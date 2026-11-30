@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 
-const API_URL = String(import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '') || 'https://api-bastidores.onrender.com';
+export const API_URL = String(import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '') || 'https://api-bastidores.onrender.com';
 
 /**
  * Token compartido para los endpoints del asistente. Se configura en el build

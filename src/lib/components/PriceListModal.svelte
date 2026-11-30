@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { api, authenticatedFetch } from '$lib/api/client';
+  import { api, authenticatedFetch, API_URL } from '$lib/api/client';
   import { appStore } from '$lib/stores/appStore.svelte';
+  import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
   import { invoke } from '@tauri-apps/api/core';
   import { Image } from '@tauri-apps/api/image';
   import { writeImage } from '@tauri-apps/plugin-clipboard-manager';
@@ -53,7 +54,8 @@
       images = await Promise.all(fetched.map(async (image) => {
         try {
           const url = image.view_url ?? api.getPriceListViewUrl(image.id);
-          const response = await authenticatedFetch(url);
+          const isApiUrl = url.startsWith(API_URL);
+          const response = isApiUrl ? await authenticatedFetch(url) : await tauriFetch(url);
           if (!response.ok) return image;
           return { ...image, view_url: URL.createObjectURL(await response.blob()) };
         } catch {

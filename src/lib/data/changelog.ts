@@ -1,4 +1,5 @@
 export const CHANGELOG: Record<string, string> = {
+  '2.6.3': `Listas de precios: las imágenes vuelven a cargar cuando el backend devuelve/usa URLs externas (Supabase Storage); el token de la app solo se envía a endpoints de la API, evitando 400/401 al precargar las imágenes.`,
   '2.6.2': `Facturación: el campo Taller tiene un botón para elegir entre todas sus direcciones conocidas, guardar la dirección actual y borrar direcciones guardadas del taller con confirmación; al elegir un taller ya no se fuerza una sola dirección.
 Facturación: las promos "N x M" ya no se invierten al ordenar medidas — "Promo 23 x 1" se conserva tal cual y el bastidor sigue ordenándose menor x mayor.
 Conexión: todas las llamadas a la API y las imágenes (listas de precios, tareas y comprobantes) viajan con el token de la estación; la URL de la API se puede cambiar con VITE_API_URL.
