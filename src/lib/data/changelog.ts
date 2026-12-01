@@ -1,4 +1,5 @@
 export const CHANGELOG: Record<string, string> = {
+  '2.6.4': `Listas de precios: las imágenes vuelven a mostrarse. El panel se recargaba en bucle y revocaba la imagen antes de que se dibujara, así que aparecía el ícono de imagen rota. Ese bucle además descargaba las listas sin parar y ralentizaba el resto de la app; ahora carga una sola vez y libera la memoria al cerrar.`,
   '2.6.3': `Listas de precios: las imágenes vuelven a cargar cuando el backend devuelve/usa URLs externas (Supabase Storage); el token de la app solo se envía a endpoints de la API, evitando 400/401 al precargar las imágenes.`,
   '2.6.2': `Facturación: el campo Taller tiene un botón para elegir entre todas sus direcciones conocidas, guardar la dirección actual y borrar direcciones guardadas del taller con confirmación; al elegir un taller ya no se fuerza una sola dirección.
 Facturación: las promos "N x M" ya no se invierten al ordenar medidas — "Promo 23 x 1" se conserva tal cual y el bastidor sigue ordenándose menor x mayor.

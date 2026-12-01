@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { api, authenticatedFetch, API_URL } from '$lib/api/client';
   import { appStore } from '$lib/stores/appStore.svelte';
   import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
@@ -31,10 +31,11 @@
   let currentImage = $derived(images.find(img => img.position === currentPos) ?? null);
 
   $effect(() => {
-    if (show) {
+    if (!show) return;
+    untrack(() => {
       loadImages();
       zoomPercent = 0;
-    }
+    });
   });
 
   $effect(() => {
