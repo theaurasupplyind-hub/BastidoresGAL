@@ -112,7 +112,7 @@ on:
     tags: ['v*']
 # después
 on:
-  workflow_dispatch:  # local release.ps1 es el único builder/firmante (galv2.key, jesus90)
+  workflow_dispatch:  # local release.ps1 es el único builder/firmante (galv2.key; contraseña por env)
 ```
 `release.ps1` queda como único responsable: `build + sign + gh release upload --clobber ambos + POST manifest` en un solo flujo atómico. Para release manual desde CI, disparar `Run workflow` manualmente.
 
@@ -120,12 +120,12 @@ on:
 ```powershell
 $tmp="$env:TEMP\fix237"; gh release download v2.3.7 --pattern "BastidoresGAL_2.3.7_x64-setup.exe" --clobber --dir $tmp
 $env:TAURI_SIGNING_PRIVATE_KEY=(Get-Content $env:USERPROFILE\.tauri\galv2.key -Raw).Trim()
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD="jesus90"
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$env:SIGNING_KEY_PASSWORD
 npx tauri signer sign "$tmp\BastidoresGAL_2.3.7_x64-setup.exe"
 $sig=(Get-Content "$tmp\BastidoresGAL_2.3.7_x64-setup.exe.sig" -Raw).Trim()
 gh release upload v2.3.7 "$tmp\BastidoresGAL_2.3.7_x64-setup.exe.sig" --clobber
 $latestJson='{"version":"v2.3.7","notes":"Actualizacion v2.3.7","pub_date":"' + (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") + '","platforms":{"windows-x86_64":{"signature":"' + $sig + '","url":"https://github.com/theaurasupplyind-hub/BastidoresGAL/releases/download/v2.3.7/BastidoresGAL_2.3.7_x64-setup.exe"}}}'
-Invoke-RestMethod -Uri "https://api-bastidores.onrender.com/updater/manifest" -Method Post -Headers @{Authorization="Bearer de0cc63994894c43a3f21a96281ccfc5";"Content-Type"="application/json"} -Body $latestJson
+Invoke-RestMethod -Uri "https://api-bastidores.onrender.com/updater/manifest" -Method Post -Headers @{Authorization="Bearer $env:UPDATER_TOKEN";"Content-Type"="application/json"} -Body $latestJson
 # Verificado: re-sign posterior da MATCH, backend sig == gh sig, 2.3.6 ya puede instalar
 ```
 
@@ -146,7 +146,7 @@ Invoke-RestMethod -Uri "https://api-bastidores.onrender.com/updater/manifest" -M
 $Tag     = "v2.2.11"
 $Version = "2.2.11"
 $Repo    = "theaurasupplyind-hub/BastidoresGAL"
-$Token   = "de0cc63994894c43a3f21a96281ccfc5"
+$Token   = $env:UPDATER_TOKEN
 
 # 1. Descargar el .exe de GitHub
 $tmpDir = "$env:TEMP\sigfix"
@@ -159,7 +159,7 @@ Invoke-WebRequest -Uri $exeUrl -OutFile $exePath -TimeoutSec 120
 # 2. Firmar con la clave privada
 $key = (Get-Content "$env:USERPROFILE\.tauri\galv2.key" -Raw).Trim()
 $env:TAURI_SIGNING_PRIVATE_KEY          = $key
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "jesus90"
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $env:SIGNING_KEY_PASSWORD
 Push-Location "D:\jesus\Documents\Desarrollo\galv2-tauri"
 npx tauri signer sign "$exePath"
 Pop-Location
@@ -229,11 +229,11 @@ Nota: `npm run tauri build` (comando plano) **falla** en esta PC por este motivo
 | Componente | Ubicación |
 |-----------|-----------|
 | Script de release | `~\.tauri\release.ps1` |
-| Clave privada (firma) | `~\.tauri\galv2.key` (contraseña: `jesus90`) |
+| Clave privada (firma) | `~\.tauri\galv2.key` (contraseña: env local, ver `release.ps1`) |
 | Clave pública (verificación) | `src-tauri/tauri.conf.json` → `plugins.updater.pubkey` |
 | Key ID | `2758D35578273AD3` |
 | Backend (API) | `https://api-bastidores.onrender.com` |
-| Endpoint manifest | `POST /updater/manifest` (token: `de0cc63994894c43a3f21a96281ccfc5`) |
+| Endpoint manifest | `POST /updater/manifest` (token: env `UPDATER_TOKEN` en Render; el valor vive solo en `release.ps1` local) |
 | Endpoint público | `GET /latest.json` |
 | Código backend (updater) | `D:\jesus\Documents\Desarrollo\backend_gal\main.py` (líneas 3631-3652) |
 
@@ -247,7 +247,7 @@ Nota: `npm run tauri build` (comando plano) **falla** en esta PC por este motivo
 - La app instalada con v2.2.3 o anterior tiene una pubkey diferente (`2B8408392103D940`). Esas versiones JAMÁS podrán actualizar por el updater. Deben instalar manualmente v2.2.7+.
 - Al hacer un release, el script sube el `.exe` y `.sig` al mismo tiempo. Si se corre el script dos veces, el segundo build puede producir un `.exe` con hash diferente al del `.sig` original. Siempre usar `--clobber` para sobrescribir ambos archivos.
 - El `release.ps1` usa `Invoke-RestMethod` para subir el manifest al backend. **NUNCA uses `curl.exe`** para esto desde PowerShell 5.1, porque manglea los quotes del JSON. Siempre usa `Invoke-RestMethod -Body`.
-- La contraseña de la clave privada es `jesus90`. Está documentada aquí para emergencias, pero no compartas este archivo.
+- Los secretos (token del manifest y contraseña de la clave privada) **nunca** se escriben en este archivo: el token vive en la env `UPDATER_TOKEN` de Render y embebido solo en `release.ps1` local; la contraseña de firma va por env (`SIGNING_KEY_PASSWORD`) al correr el script.
 
 ---
 
@@ -263,7 +263,7 @@ Cuando el release ya se subió a GitHub pero la firma no coincide (`signature ve
 $Tag     = "v2.2.11"
 $Version = "2.2.11"
 $Repo    = "theaurasupplyind-hub/BastidoresGAL"
-$Token   = "de0cc63994894c43a3f21a96281ccfc5"
+$Token   = $env:UPDATER_TOKEN
 ```
 
 ### Diagnóstico rápido
@@ -300,7 +300,7 @@ Invoke-WebRequest -Uri $exeUrl -OutFile $exePath -TimeoutSec 120
 # 2. Firmar con la clave privada
 $key = (Get-Content "$env:USERPROFILE\.tauri\galv2.key" -Raw).Trim()
 $env:TAURI_SIGNING_PRIVATE_KEY          = $key
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "jesus90"
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $env:SIGNING_KEY_PASSWORD
 Push-Location "D:\jesus\Documents\Desarrollo\galv2-tauri"
 npx tauri signer sign "$exePath"
 Pop-Location
@@ -338,6 +338,6 @@ $correctUrl = "https://github.com/theaurasupplyind-hub/BastidoresGAL/releases/do
 $now = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $sig = (Invoke-RestMethod "https://api-bastidores.onrender.com/latest.json").platforms.'windows-x86_64'.signature
 $latestJson = '{"version":"v2.2.11","notes":"Actualizacion v2.2.11","pub_date":"' + $now + '","platforms":{"windows-x86_64":{"signature":"' + $sig + '","url":"' + $correctUrl + '"}}}'
-Invoke-RestMethod -Uri "https://api-bastidores.onrender.com/updater/manifest" -Method Post -Headers @{ Authorization = "Bearer de0cc63994894c43a3f21a96281ccfc5"; "Content-Type" = "application/json" } -Body $latestJson -TimeoutSec 120
+Invoke-RestMethod -Uri "https://api-bastidores.onrender.com/updater/manifest" -Method Post -Headers @{ Authorization = "Bearer $env:UPDATER_TOKEN"; "Content-Type" = "application/json" } -Body $latestJson -TimeoutSec 120
 "URL corregida"
 ```
