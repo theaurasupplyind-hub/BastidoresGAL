@@ -103,9 +103,10 @@ fn get_css(style: InvoiceStyle) -> String {
 "#;
 
     let totals_css = r#"
-.totals-stack { display:flex; flex-direction:column; align-items:flex-end; gap:2px; }
-.subtotal-line { font-size:13px; color:#888; font-weight:600; white-space:nowrap; }
-.grandtotal-line { font-size:22px; font-weight:900; color:#222; white-space:nowrap; }
+.totals-stack { display:flex; flex-direction:column; align-items:flex-end; gap:1px; }
+.subtotal-line { font-size:12px; color:#888; font-weight:600; white-space:nowrap; }
+.grandtotal-line { font-size:20px; font-weight:900; color:#222; white-space:nowrap; line-height:1.1; }
+.totals-stack .saldo-value.pagado, .totals-stack .saldo-value.debe { font-size:24px !important; line-height:1; white-space:nowrap; }
 .entrega-badge { background:transparent; border-radius:6px; padding:4px 12px; font-size:15px; font-weight:600; color:#333; text-align:center; margin:0 auto; white-space:nowrap; flex-shrink:0; max-width:45%; overflow:hidden; text-overflow:ellipsis; }
 .entrega-badge span { font-size:22px; line-height:1.1; font-weight:800; color:#000; }
 .entrega-badge.original-test-entrega span { font-size:22px; line-height:1.1; font-weight:800; color:#666; }
@@ -216,7 +217,7 @@ fn is_retirar_item(item: &InvoiceItem) -> bool {
     d.split(|c: char| !c.is_alphanumeric()).any(|w| w == "retirar")
 }
 
-fn build_one_half(data: &InvoiceData, style: InvoiceStyle, items_subset: &[InvoiceItem], page_subtotal: f64) -> String {
+fn build_one_half(data: &InvoiceData, style: InvoiceStyle, items_subset: &[InvoiceItem], page_subtotal: f64, pad_rows: usize) -> String {
     let title = if data.is_presupuesto { "PRESUPUESTO" } else { "FACTURA" };
 
     let parts: Vec<&str> = data.fecha.split('/').collect();
@@ -275,7 +276,7 @@ fn build_one_half(data: &InvoiceData, style: InvoiceStyle, items_subset: &[Invoi
         }
     };
 
-    let items_rows = build_items_rows(items_subset);
+    let items_rows = build_items_rows(items_subset, pad_rows);
     let entrega_text = format_entrega_display(&data.fecha_entrega);
 
     match style {
@@ -311,9 +312,9 @@ fn build_one_half(data: &InvoiceData, style: InvoiceStyle, items_subset: &[Invoi
     }
 }
 
-fn build_items_rows(items: &[InvoiceItem]) -> String {
+fn build_items_rows(items: &[InvoiceItem], min_rows: usize) -> String {
     let mut rows = String::new();
-    let row_count = items.len().max(7);
+    let row_count = items.len().max(min_rows);
     for i in 0..row_count {
         let (qty, desc, price, total) = if i < items.len() {
             let it = &items[i];
@@ -643,6 +644,44 @@ fn push_paired_page(pages_html: &mut String, is_first: &mut bool, top: &str, bot
     ));
 }
 
+/// Filas por mitad en presupuestos: 7 hasta 10 ítems; con más, 6. El footer
+/// detallado de 3 líneas (subtotal hoja + total gral + saldo) desbordaba la
+/// media hoja con 7 filas en presupuestos largos y el Saldo quedaba solapado
+/// con la línea de corte.
+const MAX_ITEMS_PRESUPUESTO_7_FILAS: usize = 10;
+const FILAS_PRESUPUESTO_CORTO: usize = 7;
+const FILAS_PRESUPUESTO_LARGO: usize = 6;
+/// Relleno de filas vacías en una factura de una sola mitad.
+const PAD_ROWS_SINGLE: usize = 7;
+
+/// Parte los ítems de un presupuesto en mitades (7 filas hasta 10 ítems, 6
+/// filas para presupuestos más largos) y las apila de a 2 por hoja (la segunda
+/// mitad queda en `pending` si sobra).
+fn push_presupuesto_halves(
+    data: &InvoiceData,
+    style: InvoiceStyle,
+    pages_html: &mut String,
+    is_first: &mut bool,
+    pending: &mut Option<String>,
+) {
+    let filas_por_mitad = if data.items.len() > MAX_ITEMS_PRESUPUESTO_7_FILAS {
+        FILAS_PRESUPUESTO_LARGO
+    } else {
+        FILAS_PRESUPUESTO_CORTO
+    };
+    let chunks: Vec<_> = data.items.chunks(filas_por_mitad).collect();
+    let chunks = if chunks.is_empty() { vec![&[] as &[InvoiceItem]] } else { chunks };
+    for chunk in chunks {
+        let page_subtotal: f64 = chunk.iter().map(|i| i.total).sum();
+        let half = build_one_half(data, style, chunk, page_subtotal, filas_por_mitad);
+        if let Some(top) = pending.take() {
+            push_paired_page(pages_html, is_first, &top, Some(&half));
+        } else {
+            *pending = Some(half);
+        }
+    }
+}
+
 /// Hoja exclusiva de hoja completa para una única factura larga.
 /// Las filas siguen y ocupan la hoja, sin duplicar copia.
 fn push_full_page(pages_html: &mut String, is_first: &mut bool, half: &str) {
@@ -668,29 +707,17 @@ pub fn render_invoice_html(data: &InvoiceData) -> String {
     let mut is_first = true;
 
     if data.is_presupuesto {
-        let max_rows = 7;
-        let chunks: Vec<_> = data.items.chunks(max_rows).collect();
-        let chunks = if chunks.is_empty() { vec![&[] as &[InvoiceItem]] } else { chunks };
-
         // Cada chunk es una mitad; se apilan de a 2 por hoja.
         let mut pending: Option<String> = None;
-        for chunk in chunks {
-            let page_subtotal: f64 = chunk.iter().map(|i| i.total).sum();
-            let half = build_one_half(data, data.style, chunk, page_subtotal);
-            if let Some(top) = pending.take() {
-                push_paired_page(&mut pages_html, &mut is_first, &top, Some(&half));
-            } else {
-                pending = Some(half);
-            }
-        }
+        push_presupuesto_halves(data, data.style, &mut pages_html, &mut is_first, &mut pending);
         if let Some(top) = pending.take() {
             push_paired_page(&mut pages_html, &mut is_first, &top, None);
         }
-    } else if data.items.len() > 7 {
-        let half = build_one_half(data, data.style, &data.items, data.total);
+    } else if data.items.len() > PAD_ROWS_SINGLE {
+        let half = build_one_half(data, data.style, &data.items, data.total, PAD_ROWS_SINGLE);
         push_full_page(&mut pages_html, &mut is_first, &half);
     } else {
-        let half = build_one_half(data, data.style, &data.items, data.total);
+        let half = build_one_half(data, data.style, &data.items, data.total, PAD_ROWS_SINGLE);
         push_paired_page(&mut pages_html, &mut is_first, &half, None);
     }
 
@@ -725,29 +752,17 @@ pub fn render_invoices_batch_html(invoices: &[InvoiceData]) -> String {
 
     for data in invoices {
         if data.is_presupuesto {
-            let max_rows = 7;
-            let chunks: Vec<_> = data.items.chunks(max_rows).collect();
-            let chunks = if chunks.is_empty() { vec![&[] as &[InvoiceItem]] } else { chunks };
-
-            for chunk in chunks {
-                let page_subtotal: f64 = chunk.iter().map(|i| i.total).sum();
-                let half = build_one_half(data, style, chunk, page_subtotal);
-                if let Some(top) = pending.take() {
-                    push_paired_page(&mut pages_html, &mut is_first, &top, Some(&half));
-                } else {
-                    pending = Some(half);
-                }
-            }
-        } else if data.items.len() > 7 {
+            push_presupuesto_halves(data, style, &mut pages_html, &mut is_first, &mut pending);
+        } else if data.items.len() > PAD_ROWS_SINGLE {
             // Factura larga en lote: ocupa hoja completa exclusiva para no
             // desbordarse sobre la otra mitad. Primero se vacía el pendiente.
             if let Some(top) = pending.take() {
                 push_paired_page(&mut pages_html, &mut is_first, &top, None);
             }
-            let half = build_one_half(data, style, &data.items, data.total);
+            let half = build_one_half(data, style, &data.items, data.total, PAD_ROWS_SINGLE);
             push_full_page(&mut pages_html, &mut is_first, &half);
         } else {
-            let half = build_one_half(data, style, &data.items, data.total);
+            let half = build_one_half(data, style, &data.items, data.total, PAD_ROWS_SINGLE);
             if let Some(top) = pending.take() {
                 push_paired_page(&mut pages_html, &mut is_first, &top, Some(&half));
             } else {
@@ -806,4 +821,96 @@ pub fn generate_molduras_pdf(html_content: &str, output_path: &str) -> Result<()
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Error al crear directorio: {}", e))?;
     html_to_pdf(html_content, output_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data_con_items(n: usize, is_presupuesto: bool) -> InvoiceData {
+        let items: Vec<InvoiceItem> = (1..=n)
+            .map(|i| InvoiceItem {
+                cantidad: 1.0,
+                descripcion: format!("Item {}", i),
+                precio_unitario: 100.0,
+                total: 100.0,
+            })
+            .collect();
+        InvoiceData {
+            num_presupuesto: "P-1".to_string(),
+            num_factura: "F-1".to_string(),
+            fecha: "1/12/2026".to_string(),
+            cliente_nombre: "Lucas".to_string(),
+            cliente_domicilio: "Wenceslao Villafañe 584".to_string(),
+            cliente_telefono: "351-239-0977".to_string(),
+            total: 100.0 * n as f64,
+            envio: 0.0,
+            // Pago parcial: fuerza la línea "Saldo:" en el footer detallado.
+            saldo: 50.0 * n as f64,
+            items,
+            is_presupuesto,
+            style: InvoiceStyle::Original,
+            fecha_entrega: String::new(),
+        }
+    }
+
+    fn contar_filas(html: &str) -> usize {
+        html.matches("<td class=\"col-cant\">").count()
+    }
+
+    #[test]
+    fn presupuesto_11_items_parte_en_mitades_de_6() {
+        let html = render_invoice_html(&data_con_items(11, true));
+        // 2 mitades de 6 filas (la segunda rellena con vacías): 12 filas en total.
+        assert_eq!(contar_filas(&html), 12);
+        // El ítem 7 arranca la segunda mitad: aparece después del primer corte.
+        let corte = html.find("<div class=\"cut-indicator\">").expect("debe haber línea de corte");
+        let pos7 = html.find("Item 7").expect("falta Item 7");
+        assert!(pos7 > corte, "Item 7 debe estar en la segunda mitad");
+        // Footer multipágina compacto presente.
+        assert!(html.contains("totals-stack .saldo-value"));
+        assert!(html.contains("Saldo:"));
+    }
+
+    #[test]
+    fn presupuesto_6_items_una_sola_mitad() {
+        let html = render_invoice_html(&data_con_items(6, true));
+        // Una sola mitad, rellena a 7 filas vacías como antes.
+        assert_eq!(contar_filas(&html), 7);
+    }
+
+    #[test]
+    fn presupuesto_8_items_parte_en_mitades_de_7() {
+        let html = render_invoice_html(&data_con_items(8, true));
+        // Hasta 10 ítems el chunk sigue siendo de 7: 7 + 1 (rellena a 7) = 14.
+        assert_eq!(contar_filas(&html), 14);
+        let corte = html.find("<div class=\"cut-indicator\">").expect("debe haber línea de corte");
+        let pos8 = html.find("Item 8").expect("falta Item 8");
+        assert!(pos8 > corte, "Item 8 debe estar en la segunda mitad");
+    }
+
+    #[test]
+    fn presupuesto_10_items_parte_en_mitades_de_7() {
+        let html = render_invoice_html(&data_con_items(10, true));
+        assert_eq!(contar_filas(&html), 14);
+    }
+
+    #[test]
+    fn presupuesto_12_items_parte_en_mitades_de_6() {
+        let html = render_invoice_html(&data_con_items(12, true));
+        // Más de 10 ítems: chunk de 6 → 6 + 6, sin relleno.
+        assert_eq!(contar_filas(&html), 12);
+    }
+
+    #[test]
+    fn factura_simple_rellena_a_7() {
+        let html = render_invoice_html(&data_con_items(3, false));
+        assert_eq!(contar_filas(&html), 7);
+    }
+
+    #[test]
+    fn batch_presupuesto_usa_el_mismo_chunking() {
+        let html = render_invoices_batch_html(&[data_con_items(11, true)]);
+        assert_eq!(contar_filas(&html), 12);
+    }
 }

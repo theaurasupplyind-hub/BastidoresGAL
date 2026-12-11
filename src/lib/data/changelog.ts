@@ -1,4 +1,5 @@
 export const CHANGELOG: Record<string, string> = {
+  '2.6.6': `PDF de presupuestos: con más de 10 ítems las filas se reparten en mitades de 6 en vez de 7 — el Saldo ya no queda tapado por la línea de corte cuando la factura tiene muchos ítems.`,
   '2.6.5': `Estadísticas: nueva pestaña Demanda — pronóstico Holt-Winters (elegido por backtest) de pedidos y unidades por semana para las próximas 12 semanas, con banda de confianza, unidades por tipo de pedido y top 10 de productos que más se van a mover, con explicación metodológica (botón ⓘ).
 Estadísticas: nueva pestaña Ciclo de compra — ciclo típico de cada cliente (mediana de sus intervalos entre compras), estado al día / por vencer / vencido según días desde la última compra, segmentos de clientes, evolución del intervalo típico y buscador con filtro por estado.
 Panel: recordatorios ocultos tras el toggle de campana en la tarjeta de tareas, separados de la lista principal; desde el modal de tarea se puede pasar a recordatorio y viceversa (el recordatorio no se puede fijar), y la papelera los distingue al restaurarlos.
