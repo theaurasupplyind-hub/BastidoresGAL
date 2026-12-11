@@ -3,6 +3,8 @@
   import { api } from '$lib/api/client';
   import { appStore } from '$lib/stores/appStore.svelte';
   import { cacheStore } from '$lib/stores/cacheStore.svelte';
+  import { enqueueAndRun } from '$lib/stores/outbox';
+  import { perfMark } from '$lib/utils/perf';
   import { startPdfTimer, endPdfTimer } from '$lib/stores/pdfTimerStore.svelte';
   import type { Factura, InvoiceItem, FechasEntrega } from '$lib/types';
   import { parseFechasEntrega, formatFechasEntregaDisplay } from '$lib/types';
@@ -516,89 +518,119 @@
     appStore.kanbanSelectedCount = selectedIds.size;
   });
 
+  // Campos exactos por transición (los mismos PATCH de siempre, ni uno más
+  // ni uno menos). null = transición sin efecto en el servidor (no se mueve).
+  function transitionFields(fromIdx: number, toIdx: number, todayStr: string): Record<string, string> | null {
+    if (fromIdx === EN_ESPERA_COL_IDX || toIdx === EN_ESPERA_COL_IDX) {
+      if (fromIdx === EN_ESPERA_COL_IDX && toIdx === 3) {
+        return { estado_kanban: 'ENTREGADO', estado_entrega: 'ENTREGADO', estado_moldura: 'DELETED', estado_orden_tela: 'DELETED', fecha_entrega: todayStr };
+      }
+      if (fromIdx === EN_ESPERA_COL_IDX && toIdx === 2) return { estado_kanban: 'LISTO' };
+      if (fromIdx === 3 && toIdx === EN_ESPERA_COL_IDX) {
+        return { estado_kanban: 'EN_ESPERA', estado_entrega: 'PENDIENTE', estado_moldura: 'PENDING', estado_orden_tela: 'PENDING' };
+      }
+      if (fromIdx === 2 && toIdx === EN_ESPERA_COL_IDX) return { estado_kanban: 'EN_ESPERA' };
+      return null;
+    }
+    const fromKey = COLUMNS[fromIdx].key;
+    const toKey = COLUMNS[toIdx].key;
+    const fields: Record<string, string> = { estado_kanban: toKey };
+    if (toKey === 'ENTREGADO') {
+      fields.estado_entrega = 'ENTREGADO';
+      fields.estado_moldura = 'DELETED';
+      fields.estado_orden_tela = 'DELETED';
+      fields.fecha_entrega = todayStr;
+    } else if (fromKey === 'ENTREGADO') {
+      fields.estado_entrega = 'PENDIENTE';
+      fields.estado_moldura = 'PENDING';
+      fields.estado_orden_tela = 'PENDING';
+    }
+    return fields;
+  }
+
+  function sortForColumn(cards: Factura[], toIdx: number) {
+    if (toIdx === EN_ESPERA_COL_IDX) {
+      cards.sort((a, b) => parseFecha(a.fecha).getTime() - parseFecha(b.fecha).getTime());
+      return;
+    }
+    const toKey = COLUMNS[toIdx].key;
+    if (toKey === 'ENTREGADO') {
+      cards.sort((a, b) => {
+        const da = a.entregado_at ? new Date(a.entregado_at).getTime() : 0;
+        const db = b.entregado_at ? new Date(b.entregado_at).getTime() : 0;
+        return db - da;
+      });
+    } else if (toKey === 'PEDIDO') {
+      cards.sort((a, b) => {
+        if (a._no_confirmado && !b._no_confirmado) return 1;
+        if (!a._no_confirmado && b._no_confirmado) return -1;
+        return parseFecha(a.fecha).getTime() - parseFecha(b.fecha).getTime();
+      });
+    } else {
+      cards.sort((a, b) => parseFecha(a.fecha).getTime() - parseFecha(b.fecha).getTime());
+    }
+  }
+
   async function moveCards(fromIdx: number, toIdx: number) {
     if (fromIdx < 0 || fromIdx > 4 || toIdx < 0 || toIdx > 4) return;
+    const t0 = performance.now();
     const todayStr = new Date().toLocaleDateString('es-AR');
+    const esEnEspera = fromIdx === EN_ESPERA_COL_IDX || toIdx === EN_ESPERA_COL_IDX;
 
-    if (fromIdx === EN_ESPERA_COL_IDX || toIdx === EN_ESPERA_COL_IDX) {
-      // Handle EN_ESPERA column transitions
-      let cards: Factura[];
-      if (fromIdx === EN_ESPERA_COL_IDX) {
-        cards = enEsperaCards.filter(c => selectedIds.has(c.id));
-      } else {
-        cards = columns[fromIdx].cards.filter(c => selectedIds.has(c.id));
-      }
-      if (cards.length === 0) {
-        appStore.showToast('Seleccioná cards primero', 'info');
-        return;
-      }
-      try {
-        await Promise.all(cards.map(c => {
-          if (fromIdx === EN_ESPERA_COL_IDX && toIdx === 3) {
-            return Promise.all([
-              api.patchInvoiceField(c.id, 'estado_kanban', 'ENTREGADO'),
-              api.patchInvoiceField(c.id, 'estado_entrega', 'ENTREGADO'),
-              api.patchInvoiceField(c.id, 'estado_moldura', 'DELETED'),
-              api.patchInvoiceField(c.id, 'estado_orden_tela', 'DELETED'),
-              api.patchInvoiceField(c.id, 'fecha_entrega', todayStr),
-            ]);
-          }
-          if (fromIdx === EN_ESPERA_COL_IDX && toIdx === 2) {
-            return api.patchInvoiceField(c.id, 'estado_kanban', 'LISTO');
-          }
-          if (fromIdx === 3 && toIdx === EN_ESPERA_COL_IDX) {
-            return Promise.all([
-              api.patchInvoiceField(c.id, 'estado_kanban', 'EN_ESPERA'),
-              api.patchInvoiceField(c.id, 'estado_entrega', 'PENDIENTE'),
-              api.patchInvoiceField(c.id, 'estado_moldura', 'PENDING'),
-              api.patchInvoiceField(c.id, 'estado_orden_tela', 'PENDING'),
-            ]);
-          }
-          if (fromIdx === 2 && toIdx === EN_ESPERA_COL_IDX) {
-            return api.patchInvoiceField(c.id, 'estado_kanban', 'EN_ESPERA');
-          }
-          return Promise.resolve();
-        }));
-        appStore.showToast(`${cards.length} factura(s) movidas`, 'success');
-      } catch (e: any) {
-        appStore.alert('Error al mover: ' + (e?.message || e));
-        return;
-      }
-      cacheStore.invalidate('facturas');
-      deselectAll();
-      await loadData();
+    let cards: Factura[];
+    if (fromIdx === EN_ESPERA_COL_IDX) cards = enEsperaCards.filter(c => selectedIds.has(c.id));
+    else cards = columns[fromIdx].cards.filter(c => selectedIds.has(c.id));
+
+    if (cards.length === 0) {
+      appStore.showToast(esEnEspera ? 'Seleccioná cards primero' : `Seleccioná cards en ${COLUMNS[fromIdx].title}`, 'info');
       return;
     }
 
-    const fromKey = COLUMNS[fromIdx].key;
-    const toKey = COLUMNS[toIdx].key;
-    const cards = columns[fromIdx].cards.filter(c => selectedIds.has(c.id));
-    if (cards.length === 0) {
-      appStore.showToast(`Seleccioná cards en ${COLUMNS[fromIdx].title}`, 'info');
-      return;
+    const fields = transitionFields(fromIdx, toIdx, todayStr);
+    const movable = fields ? cards : [];
+    const movableIds = new Set(movable.map(c => c.id));
+
+    // Optimista: aplicar campos, sacar del origen y ubicar en destino
+    // (respetando el filtro vigente de la columna, igual que tras recargar).
+    if (fields) {
+      for (const c of movable) {
+        for (const [k, v] of Object.entries(fields)) {
+          (c as any)[k] = v;
+          cacheStore.updateFactura(c.id, k, v);
+        }
+      }
+      const targetFilterKey = (toIdx === EN_ESPERA_COL_IDX ? 'ENTREGADO' : COLUMNS[toIdx].key) as ColKey;
+      const incoming = applyFilters(movable, targetFilterKey);
+      if (fromIdx === EN_ESPERA_COL_IDX) enEsperaCards = enEsperaCards.filter(c => !movableIds.has(c.id));
+      else columns[fromIdx].cards = columns[fromIdx].cards.filter(c => !movableIds.has(c.id));
+      if (toIdx === EN_ESPERA_COL_IDX) {
+        const base = [...enEsperaCards, ...incoming];
+        sortForColumn(base, toIdx);
+        enEsperaCards = base;
+      } else {
+        const base = [...columns[toIdx].cards, ...incoming];
+        sortForColumn(base, toIdx);
+        columns[toIdx].cards = base;
+      }
+      columns = [...columns];
+      facturas = facturas.map(f => (movableIds.has(f.id) ? { ...f, ...(fields as any) } : f));
     }
 
     try {
-      await Promise.all(cards.map(c => {
-        const patches = [api.patchInvoiceField(c.id, 'estado_kanban', toKey)];
-        if (toKey === 'ENTREGADO') {
-          patches.push(api.patchInvoiceField(c.id, 'estado_entrega', 'ENTREGADO'));
-          patches.push(api.patchInvoiceField(c.id, 'estado_moldura', 'DELETED'));
-          patches.push(api.patchInvoiceField(c.id, 'estado_orden_tela', 'DELETED'));
-          patches.push(api.patchInvoiceField(c.id, 'fecha_entrega', todayStr));
-        } else if (fromKey === 'ENTREGADO') {
-          patches.push(api.patchInvoiceField(c.id, 'estado_entrega', 'PENDIENTE'));
-          patches.push(api.patchInvoiceField(c.id, 'estado_moldura', 'PENDING'));
-          patches.push(api.patchInvoiceField(c.id, 'estado_orden_tela', 'PENDING'));
-        }
-        return Promise.all(patches);
-      }));
-      appStore.showToast(`${cards.length} factura(s) movidas a ${COLUMNS[toIdx].title}`, 'success');
-      cacheStore.invalidate('facturas');
+      if (fields) {
+        await Promise.all(movable.map(c => enqueueAndRun({ kind: 'invoice-fields', invoiceId: c.id, fields })));
+      }
+      appStore.showToast(
+        esEnEspera ? `${cards.length} factura(s) movidas` : `${cards.length} factura(s) movidas a ${COLUMNS[toIdx].title}`,
+        'success',
+      );
       deselectAll();
-      await loadData();
+      perfMark('kanban moveCards (ack)', t0);
     } catch (e: any) {
       appStore.alert('Error al mover: ' + (e?.message || e));
+      // Resync autoritativo: la próxima carga trae el estado real del servidor.
+      cacheStore.invalidate('facturas');
+      await loadData();
     }
   }
 
@@ -780,15 +812,34 @@
 
   async function saveCheckedItems() {
     if (modalFacturaId == null) return;
+    const t0 = performance.now();
+    const fid = modalFacturaId;
+    const items = [...checkedItems];
+    const previousSaved = new Set(savedItems);
     savingCheck = true;
+    // Optimista: reflejar en la card y en la caché, cerrar ya. El PATCH va
+    // por el outbox; si falla, el modal se reabre con la selección intacta.
+    const serialized = JSON.stringify(items);
+    for (const col of columns) {
+      const card = col.cards.find(c => c.id === fid);
+      if (card) card.items_done = serialized;
+    }
+    const enCard = enEsperaCards.find(c => c.id === fid);
+    if (enCard) enCard.items_done = serialized;
+    facturas = facturas.map(f => (f.id === fid ? { ...f, items_done: serialized } : f));
+    cacheStore.updateFactura(fid, 'items_done', serialized);
+    savedItems = new Set(items);
+    closeItemsModal();
     try {
-      await api.patchInvoiceField(modalFacturaId, 'items_done', JSON.stringify([...checkedItems]));
-      savedItems = new Set(checkedItems);
-      await reloadKanban();
-      closeItemsModal();
+      await enqueueAndRun({ kind: 'items-done', invoiceId: fid, itemsDone: items });
       appStore.showToast('Guardado', 'success');
+      perfMark('kanban saveCheckedItems (ack)', t0);
     } catch (e: any) {
       appStore.showToast('Error al guardar: ' + (e?.message || e), 'error');
+      modalFacturaId = fid;
+      checkedItems = new Set(items);
+      savedItems = previousSaved;
+      showItemsModal = true;
     } finally {
       savingCheck = false;
     }

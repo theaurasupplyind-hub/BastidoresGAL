@@ -20,6 +20,7 @@ import { parseFechasEntrega, serializeFechasEntrega, getDiaSemana, normalizeEsti
   import GIcon from '$lib/components/gastos/GIcon.svelte';
   import { suggestPrice, smartProductSearch, normalizeText, getBaseAndDims, refsToProductos, buildSuggestionDesc, type PriceSuggestion } from '$lib/utils/precios';
   import { sortDimsAsc, sortAllDimsAsc } from '$lib/utils/dims';
+  import { promoRequiereConfirmacion, formatMedida, type PromoConfirmInfo } from '$lib/utils/molduras';
 import { buscarDirecciones, formatearDireccionNominatim } from '$lib/utils/geocoding';
 import { diasRestantesNoConfirmada, construirMapaAlias, resolverDescripcionProducto, esItemProducto } from '$lib/utils/facturas';
 import type { ClientAddress } from '$lib/types';
@@ -137,6 +138,8 @@ type TallerAddressEntry = {
     return total;
   });
   let showNewAddressPrompt = $state(false);
+  let pendingPromoConfirm = $state<PromoConfirmInfo[] | null>(null);
+  let promoConfirmBypass = false;
   let pendingDeleteAddr = $state<ClientAddress | null>(null);
   let pendingDeleteTallerAddr = $state<TallerAddressEntry | null>(null);
   let newAddressLabel = $state('');
@@ -1356,6 +1359,16 @@ type TallerAddressEntry = {
     }
   }
 
+  async function confirmPromoSave() {
+    pendingPromoConfirm = null;
+    promoConfirmBypass = true;
+    try {
+      await save();
+    } finally {
+      promoConfirmBypass = false;
+    }
+  }
+
   export async function save() {
     if (!cliente_nombre.trim()) {
       appStore.showToast('Ingrese un cliente', 'error');
@@ -1393,6 +1406,19 @@ type TallerAddressEntry = {
       } catch {}
       for (const it of saveItems) {
         it.descripcion = resolverDescripcionProducto(it.descripcion, aliasMap);
+      }
+    }
+
+    // Promos: solo "Promo 2 x 1" se acepta sin preguntar. Cualquier otra
+    // frena el guardado hasta confirmar, mostrando cuántos bastidores va a
+    // producir (N por unidad x cantidad). No aplica a borradores.
+    if (!promoConfirmBypass && tipo !== 'BORRADOR') {
+      const promos = saveItems
+        .map(it => promoRequiereConfirmacion(it.descripcion, it.cantidad))
+        .filter((p): p is PromoConfirmInfo => p !== null);
+      if (promos.length) {
+        pendingPromoConfirm = promos;
+        return;
       }
     }
 
@@ -2989,6 +3015,34 @@ type TallerAddressEntry = {
       <p>
         ¿Eliminar la dirección <strong>"{addr.direccion}"</strong> del registro del taller?
         No se modificará la dirección de la factura actual.
+      </p>
+    {/snippet}
+  </ConfirmModal>
+{/if}
+
+{#if pendingPromoConfirm}
+  <ConfirmModal
+    title="Promo no estándar — confirmar"
+    confirmText="Sí, es correcto — guardar"
+    cancelText="Corregir"
+    onconfirm={confirmPromoSave}
+    oncancel={() => pendingPromoConfirm = null}
+  >
+    {#snippet children()}
+      <p>
+        La única promo aceptada sin preguntar es <strong>Promo 2 x 1</strong>. Una promo
+        <strong>N x M</strong> significa <strong>N bastidores por unidad</strong> en producción:
+      </p>
+      {#each pendingPromoConfirm as p}
+        <p style="margin-top: 0.5rem">
+          «{p.descripcion}» — cantidad <strong>{p.cantidad}</strong>{#if p.n !== null && p.effQty !== null}
+            × <strong>{p.n}</strong> = <strong>{p.effQty} bastidores</strong>{#if p.dims} de {formatMedida(p.dims.w, p.dims.h, p.dims.grosor)}{/if}{:else}
+            — no se pudo interpretar el N x M de la promo{/if}
+        </p>
+      {/each}
+      <p style="margin-top: 0.5rem">
+        La factura se guarda en la cantidad cargada; producción hace la cantidad efectiva.
+        Si la promo correcta es la 2 x 1, corregí la descripción.
       </p>
     {/snippet}
   </ConfirmModal>

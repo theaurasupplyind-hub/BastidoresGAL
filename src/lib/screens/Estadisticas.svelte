@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import { api } from '$lib/api/client';
   import { cacheStore } from '$lib/stores/cacheStore.svelte';
   import { facturasActivas, diasDemoraEntrega, diaEntregaFactura, mediana, percentil, clasificarTipoPedido, baseAgrupada, TIPOS_PEDIDO, construirMapaAlias, resolverProducto, esItemProducto } from '$lib/utils/facturas';
@@ -13,9 +13,14 @@
     metodoStat,
     normalizeTexto,
   } from '$lib/utils/pagos';
-  import { Chart, BarController, BarElement, CategoryScale, LinearScale, Tooltip, Legend, LineController, LineElement, PointElement } from 'chart.js';
+  import { construirDemanda, DEMANDA_HORIZONTE } from '$lib/utils/demanda';
+  import type { DemandaData } from '$lib/utils/demanda';
+  import { construirCiclo } from '$lib/utils/cicloCompra';
+  import type { CicloPeriodo, CicloFiltro, CicloEstado } from '$lib/utils/cicloCompra';
+  import Modal from '$lib/components/Modal.svelte';
+  import { Chart, BarController, BarElement, CategoryScale, LinearScale, Tooltip, Legend, LineController, LineElement, PointElement, DoughnutController, ArcElement } from 'chart.js';
   import ChartDataLabels from 'chartjs-plugin-datalabels';
-  Chart.register(BarController, BarElement, CategoryScale, LinearScale, Tooltip, Legend, LineController, LineElement, PointElement, ChartDataLabels);
+  Chart.register(BarController, BarElement, CategoryScale, LinearScale, Tooltip, Legend, LineController, LineElement, PointElement, DoughnutController, ArcElement, ChartDataLabels);
 
   const monthSectionPlugin = {
     id: 'monthSection',
@@ -57,8 +62,35 @@
   };
   Chart.register(monthSectionPlugin);
 
+  // Línea vertical "HOY" en el chart de demanda: índice del último punto histórico.
+  const demandaHoyPlugin = {
+    id: 'demandaHoy',
+    afterDraw(chart: Chart) {
+      const idx = chart.options.plugins?.demandaHoy?.index;
+      if (idx == null) return;
+      const { ctx, chartArea: { top, bottom }, scales: { x } } = chart;
+      if (!x) return;
+      const px = x.getPixelForValue(idx);
+      ctx.save();
+      ctx.strokeStyle = '#e67e22';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(px, top);
+      ctx.lineTo(px, bottom);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = '700 11px Inter, system-ui, sans-serif';
+      ctx.fillStyle = '#e67e22';
+      ctx.textAlign = 'center';
+      ctx.fillText('HOY', px, top - 6);
+      ctx.restore();
+    },
+  };
+  Chart.register(demandaHoyPlugin);
+
   let loading = $state(false);
-  type EstTab = 'ventas' | 'entregas' | 'formas-pago';
+  type EstTab = 'ventas' | 'entregas' | 'formas-pago' | 'demanda' | 'ciclo';
   let activeTab = $state<EstTab>('ventas');
 
   let startDate = $state('');
@@ -129,6 +161,75 @@
   let entregasMinN = $state(3);
   let entregasSort = $state<'prom' | 'facturas'>('prom');
   let entregasMinNTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // ── Curva de demanda (tab Demanda) ──
+  // Pronóstico Holt-Winters (elegido por backtest en utils/demanda) sobre la
+  // serie semanal de pedidos y unidades por tipo. Reusa entregasCache si ya
+  // está cargada (mismo fetch con items); si no, carga lazy su propio dataset.
+  const DEMANDA_LIMIT = 3000;
+  const DEMANDA_CACHE_KEY = 'demanda-hw-v1';
+  type DemandaVentana = '6m' | '12m' | '24m' | 'all';
+  let demandaCache = $state.raw<Factura[]>([]);
+  let demandaData = $state<DemandaData | null>(null);
+  let demandaLoaded = $state(false);
+  let demandaLoading = $state(false);
+  let demandaError = $state('');
+  let demandaTruncada = $state(false);
+  let demandaVentana = $state<DemandaVentana>('12m');
+  let demandaCanvas = $state<HTMLCanvasElement | undefined>(undefined);
+  let demandaTiposCanvas = $state<HTMLCanvasElement | undefined>(undefined);
+  let demandaProdCanvas = $state<HTMLCanvasElement | undefined>(undefined);
+  let demandaChart: Chart | null = null;
+  let demandaTiposChart: Chart | null = null;
+  let demandaProdChart: Chart | null = null;
+  const DEMANDA_PROD_COLORES = ['#4361ee', '#e67e22', '#27ae60', '#8e44ad', '#d35400', '#16a085', '#c0392b', '#2e86c1', '#7d3c98', '#b7950b'];
+  const DEMANDA_TIPO_COLORES: Record<string, string> = {
+    entelado: '#4361ee', sin_tela: '#e67e22', pintura: '#8e44ad', rollo: '#27ae60', otros: '#95a5a6',
+  };
+
+  // ── Ciclo de compra (tab Ciclo) ──
+  // Se deriva de facturasRec (ya cargado, sin items): el cálculo vive en
+  // utils/cicloCompra. "Compra" = ocasión (día único), típico = mediana de
+  // los intervalos propios del cliente.
+  let cicloPeriodo = $state<CicloPeriodo>('12m');
+  let cicloQuery = $state('');
+  let cicloFiltro = $state<CicloFiltro>('todos');
+  let cicloCanvas = $state<HTMLCanvasElement | undefined>(undefined);
+  let cicloSegCanvas = $state<HTMLCanvasElement | undefined>(undefined);
+  let cicloEvoCanvas = $state<HTMLCanvasElement | undefined>(undefined);
+  let cicloChart: Chart | null = null;
+  let cicloSegChart: Chart | null = null;
+  let cicloEvoChart: Chart | null = null;
+  let cicloData = $derived.by(() => construirCiclo(facturasRec, cicloPeriodo));
+  let cicloClientesVis = $derived.by(() => {
+    const q = normalizeTexto(cicloQuery);
+    return cicloData.clientes.filter(
+      (c) => (cicloFiltro === 'todos' || c.estado === cicloFiltro) && (!q || normalizeTexto(c.nombre).includes(q)),
+    );
+  });
+  const CICLO_ESTADO_LABEL: Record<CicloEstado, string> = {
+    'al-dia': 'Al día', 'por-vencer': 'Por vencer', vencido: 'Vencido', 'sin-ciclo': 'Sin ciclo',
+  };
+  const CICLO_SEG_COLORES = ['#4361ee', '#e67e22', '#27ae60', '#8e44ad', '#d4ac0d', '#95a5a6'];
+  // Modal metodológico (botón ⓘ de cada tab nuevo)
+  let infoModal = $state<'demanda' | 'ciclo' | null>(null);
+
+  function fmtNum(v: number): string {
+    return Math.round(v).toLocaleString('es-AR');
+  }
+  function fmtDelta(v: number | null): string {
+    return v == null ? '—' : `${v >= 0 ? '+' : '-'}${Math.abs(v).toFixed(1)}%`;
+  }
+  let demandaPorTipo4Txt = $derived(
+    demandaData
+      ? TIPOS_PEDIDO.map((t) => `${t.label} ~${fmtNum(demandaData!.porTipo4[t.key])}`).join(' · ')
+      : '',
+  );
+  function demandaHistVisible(): DemandaData['histWeeks'] {
+    if (!demandaData) return [];
+    const n = demandaVentana === '6m' ? 26 : demandaVentana === '12m' ? 52 : demandaVentana === '24m' ? 104 : Number.POSITIVE_INFINITY;
+    return demandaData.histWeeks.slice(-n);
+  }
 
   // ── Formas de pago (tab Pagos) ──
   // Se comparte la misma clave que la pantalla de historial para no descargar
@@ -452,6 +553,10 @@
     if (t === 'formas-pago' && !pagosLoaded && !pagosLoading) {
       await loadPagos();
     }
+    if (t === 'demanda') {
+      if (!demandaLoaded && !demandaLoading) await loadDemanda();
+      else if (demandaLoaded) buildDemandaView();
+    }
   }
 
   async function loadPagos(force = false) {
@@ -493,6 +598,37 @@
     } finally {
       entregasLoading = false;
     }
+  }
+
+  async function loadDemanda(force = false) {
+    if (demandaLoading) return;
+    demandaLoading = true;
+    demandaError = '';
+    try {
+      if (!force && entregasLoaded && entregasCache.length) {
+        // Mismo dataset con items que Entregas: no duplicar el fetch pesado.
+        demandaCache = entregasCache;
+        demandaTruncada = entregasTruncada;
+      } else {
+        if (force) cacheStore.invalidate(DEMANDA_CACHE_KEY);
+        const all = await cacheStore.fetch(DEMANDA_CACHE_KEY, () => api.listFacturas({ limit: DEMANDA_LIMIT, with_items: true }), 300000);
+        demandaCache = facturasActivas(all);
+        demandaTruncada = all.length >= DEMANDA_LIMIT;
+      }
+      demandaLoaded = true;
+      if (aliasMap.size === 0) await loadAliases(); // para resolver productos fusionados a su nombre canónico
+      buildDemandaView();
+    } catch (e: any) {
+      console.error('Error cargando demanda:', e);
+      demandaError = e?.message || 'Error al cargar la curva de demanda';
+    } finally {
+      demandaLoading = false;
+    }
+  }
+
+  function buildDemandaView() {
+    const base = demandaCache.length ? demandaCache : facturas;
+    demandaData = construirDemanda(base, new Date(), aliasMap);
   }
 
   function onMinNInput() {
@@ -1122,6 +1258,272 @@
 
   $effect(() => { chartData; canvasEl; buildChart(); });
 
+  function buildDemandaCharts() {
+    if (demandaChart) { demandaChart.destroy(); demandaChart = null; }
+    if (demandaTiposChart) { demandaTiposChart.destroy(); demandaTiposChart = null; }
+    if (demandaProdChart) { demandaProdChart.destroy(); demandaProdChart = null; }
+    if (!demandaData || demandaData.fcWeeks.length === 0) return;
+
+    const hist = demandaHistVisible();
+    const fc = demandaData.fcWeeks;
+    const histN = hist.length;
+    const labels = [...hist.map((w) => w.label), ...fc.map((w) => w.label)];
+    const nulls = (n: number) => Array<null>(n).fill(null);
+    const tooltipFmt = (prefix: string) => (ctx: any) => {
+      if (ctx.parsed.y == null) return '';
+      return `${prefix} ${Math.round(ctx.parsed.y).toLocaleString('es-AR')}`;
+    };
+    const escalas = {
+      y: { beginAtZero: true, grid: { color: '#f0f1f5' }, ticks: { color: '#999', font: { size: 11 } } },
+      x: { grid: { display: false }, ticks: { color: '#666', font: { size: 11 }, maxRotation: 45, autoSkip: true, maxTicksLimit: 20 } },
+    };
+
+    // ── Chart principal: pedidos (barras históricas + línea pronosticada con banda) ──
+    if (demandaCanvas) {
+      const grad = demandaCanvas.getContext('2d')?.createLinearGradient(0, 0, 0, 300);
+      if (grad) { grad.addColorStop(0, '#4361ee'); grad.addColorStop(1, '#7c94f5'); }
+      const ultimoHist = histN > 0 ? hist[histN - 1].pedidos : null;
+      const datasets: any[] = [
+        {
+          type: 'bar', label: 'Pedidos', order: 2,
+          data: [...hist.map((w) => w.pedidos), ...nulls(fc.length)],
+          backgroundColor: grad ?? '#4361ee', borderRadius: 4, borderSkipped: false, maxBarThickness: 28,
+        },
+        {
+          type: 'line', label: 'Pronóstico', order: 1,
+          data: [...nulls(Math.max(0, histN - 1)), ...(histN > 0 ? [ultimoHist] : []), ...fc.map((w) => w.pedidos)],
+          borderColor: '#e67e22', backgroundColor: 'transparent', tension: 0.3,
+          borderDash: [6, 4], pointRadius: 3, pointBackgroundColor: '#e67e22',
+          pointBorderColor: '#fff', pointBorderWidth: 2, pointHoverRadius: 5, spanGaps: false,
+        },
+        {
+          type: 'line', label: 'Banda alta', order: 1,
+          data: [...nulls(histN), ...fc.map((w) => w.pedidosHigh)],
+          borderColor: 'transparent', backgroundColor: 'rgba(230,126,34,0.14)', pointRadius: 0, fill: '+1', spanGaps: false,
+        },
+        {
+          type: 'line', label: 'Banda baja', order: 1,
+          data: [...nulls(histN), ...fc.map((w) => w.pedidosLow)],
+          borderColor: 'transparent', pointRadius: 0, fill: false, spanGaps: false,
+        },
+      ];
+      demandaChart = new Chart(demandaCanvas, {
+        type: 'bar',
+        data: { labels, datasets },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          animation: { duration: 700, easing: 'easeOutQuart' },
+          layout: { padding: { top: 22 } },
+          interaction: { mode: 'index', intersect: false },
+          plugins: {
+            demandaHoy: { index: Math.max(0, histN - 1) },
+            legend: { display: true, position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } },
+            tooltip: {
+              backgroundColor: '#2c3e50', padding: 10, cornerRadius: 8, displayColors: true,
+              callbacks: { label: tooltipFmt('') },
+            },
+            datalabels: { display: false },
+          },
+          scales: escalas as any,
+        },
+      });
+    }
+
+    // ── Chart por tipo: unidades/semana (histórico sólido + pronóstico punteado) ──
+    if (demandaTiposCanvas && histN > 0) {
+      const datasets: any[] = [];
+      for (const t of TIPOS_PEDIDO) {
+        const color = DEMANDA_TIPO_COLORES[t.key];
+        const ultimo = hist[histN - 1].porTipo[t.key];
+        datasets.push({
+          type: 'line', label: t.label, order: 2,
+          data: [...hist.map((w) => w.porTipo[t.key]), ...nulls(fc.length)],
+          borderColor: color, backgroundColor: 'transparent', tension: 0.3,
+          pointRadius: 0, pointHoverRadius: 4, borderWidth: 2, spanGaps: false,
+        });
+        datasets.push({
+          type: 'line', label: `${t.label} (proy.)`, order: 1,
+          data: [...nulls(Math.max(0, histN - 1)), ultimo, ...fc.map((w) => w.porTipo[t.key])],
+          borderColor: color, backgroundColor: 'transparent', tension: 0.3,
+          borderDash: [6, 4], pointRadius: 0, pointHoverRadius: 4, borderWidth: 2, spanGaps: false,
+        });
+      }
+      demandaTiposChart = new Chart(demandaTiposCanvas, {
+        type: 'line',
+        data: { labels, datasets },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          animation: { duration: 700, easing: 'easeOutQuart' },
+          layout: { padding: { top: 22 } },
+          interaction: { mode: 'index', intersect: false },
+          plugins: {
+            demandaHoy: { index: Math.max(0, histN - 1) },
+            legend: { display: true, position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } },
+            tooltip: {
+              backgroundColor: '#2c3e50', padding: 10, cornerRadius: 8,
+              callbacks: { label: tooltipFmt('') },
+            },
+            datalabels: { display: false },
+          },
+          scales: escalas as any,
+        },
+      });
+    }
+
+    // ── Chart por producto exacto: top 10 por unidades pronosticadas ──
+    if (demandaProdCanvas && histN > 0) {
+      const topProds = demandaData.productos.slice(0, 10);
+      if (topProds.length > 0) {
+        const offset = demandaData.histWeeks.length - histN;
+        const datasets: any[] = [];
+        topProds.forEach((p, i) => {
+          const color = DEMANDA_PROD_COLORES[i % DEMANDA_PROD_COLORES.length];
+          const histP = p.hist.slice(offset);
+          const ultimo = histP.length ? histP[histP.length - 1] : 0;
+          datasets.push({
+            type: 'line', label: p.producto, order: 2,
+            data: [...histP, ...nulls(fc.length)],
+            borderColor: color, backgroundColor: 'transparent', tension: 0.3,
+            pointRadius: 0, pointHoverRadius: 4, borderWidth: 2, spanGaps: false,
+          });
+          datasets.push({
+            type: 'line', label: `${p.producto} (proy.)`, order: 1,
+            data: [...nulls(Math.max(0, histN - 1)), ultimo, ...p.fc],
+            borderColor: color, backgroundColor: 'transparent', tension: 0.3,
+            borderDash: [6, 4], pointRadius: 0, pointHoverRadius: 4, borderWidth: 2, spanGaps: false,
+          });
+        });
+        demandaProdChart = new Chart(demandaProdCanvas, {
+          type: 'line',
+          data: { labels, datasets },
+          options: {
+            responsive: true, maintainAspectRatio: false,
+            animation: { duration: 700, easing: 'easeOutQuart' },
+            layout: { padding: { top: 22 } },
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+              demandaHoy: { index: Math.max(0, histN - 1) },
+              legend: { display: true, position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } },
+              tooltip: {
+                backgroundColor: '#2c3e50', padding: 10, cornerRadius: 8,
+                callbacks: { label: tooltipFmt('') },
+              },
+              datalabels: { display: false },
+            },
+            scales: escalas as any,
+          },
+        });
+      }
+    }
+  }
+
+  $effect(() => {
+    if (activeTab !== 'demanda' || !demandaData) return;
+    demandaVentana;
+    void tick().then(() => buildDemandaCharts());
+  });
+
+  function buildCicloCharts() {
+    if (cicloChart) { cicloChart.destroy(); cicloChart = null; }
+    if (cicloSegChart) { cicloSegChart.destroy(); cicloSegChart = null; }
+    if (cicloEvoChart) { cicloEvoChart.destroy(); cicloEvoChart = null; }
+    const data = cicloData;
+    if (!data) return;
+    const tooltipBase = {
+      backgroundColor: '#2c3e50', padding: 10, cornerRadius: 8,
+      titleFont: { size: 12, weight: 600 }, bodyFont: { size: 12 },
+    };
+    const escalas = {
+      y: { beginAtZero: true, grid: { color: '#f0f1f5' }, ticks: { color: '#999', font: { size: 11 } } },
+      x: { grid: { display: false }, ticks: { color: '#666', font: { size: 11 }, maxRotation: 45, autoSkip: true, maxTicksLimit: 20 } },
+    };
+
+    if (cicloCanvas) {
+      const grad = cicloCanvas.getContext('2d')?.createLinearGradient(0, 0, 0, 300);
+      if (grad) { grad.addColorStop(0, '#4361ee'); grad.addColorStop(1, '#7c94f5'); }
+      cicloChart = new Chart(cicloCanvas, {
+        type: 'bar',
+        data: {
+          labels: data.buckets.map((b) => b.label),
+          datasets: [{
+            label: 'Intervalos', data: data.buckets.map((b) => b.n),
+            backgroundColor: grad ?? '#4361ee', borderRadius: 6, borderSkipped: false, maxBarThickness: 56,
+          }],
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          animation: { duration: 700, easing: 'easeOutQuart' },
+          layout: { padding: { top: 22 } },
+          plugins: {
+            legend: { display: false },
+            tooltip: { ...tooltipBase, displayColors: false, callbacks: { label: (ctx: any) => { const b = data.buckets[ctx.dataIndex]; return b ? `${b.n} intervalos (${b.pct.toFixed(1)}%)` : ''; } } },
+            datalabels: {
+              anchor: 'end', align: 'top',
+              formatter: (v: number, ctx: any) => { const b = data.buckets[ctx.dataIndex]; return b && b.n > 0 ? `${b.n}` : ''; },
+              color: '#2c3e50', font: { size: 11, weight: 600 },
+            },
+          },
+          scales: escalas as any,
+        },
+      });
+    }
+
+    if (cicloSegCanvas) {
+      cicloSegChart = new Chart(cicloSegCanvas, {
+        type: 'doughnut',
+        data: {
+          labels: data.segmentos.map((s) => s.label),
+          datasets: [{
+            data: data.segmentos.map((s) => s.clientes),
+            backgroundColor: CICLO_SEG_COLORES,
+            borderColor: '#fff', borderWidth: 2,
+          }],
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false, cutout: '55%',
+          animation: { duration: 700, easing: 'easeOutQuart' },
+          plugins: {
+            legend: { display: true, position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } },
+            tooltip: { ...tooltipBase, callbacks: { label: (ctx: any) => { const s = data.segmentos[ctx.dataIndex]; return s ? `${s.clientes} clientes (${s.pct.toFixed(1)}%)` : ''; } } },
+            datalabels: { display: false },
+          },
+        },
+      });
+    }
+
+    if (cicloEvoCanvas && data.evolucion.length > 0) {
+      const gradEvo = cicloEvoCanvas.getContext('2d')?.createLinearGradient(0, 0, 0, 300);
+      if (gradEvo) { gradEvo.addColorStop(0, 'rgba(67,97,238,0.35)'); gradEvo.addColorStop(1, 'rgba(67,97,238,0.02)'); }
+      cicloEvoChart = new Chart(cicloEvoCanvas, {
+        type: 'line',
+        data: {
+          labels: data.evolucion.map((e) => e.label),
+          datasets: [{
+            label: 'Intervalo típico (mediana, días)', data: data.evolucion.map((e) => e.mediana),
+            borderColor: '#4361ee', backgroundColor: gradEvo ?? 'transparent', fill: true, tension: 0.3,
+            pointRadius: 3, pointBackgroundColor: '#4361ee', pointBorderColor: '#fff', pointBorderWidth: 2, pointHoverRadius: 5,
+          }],
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          animation: { duration: 700, easing: 'easeOutQuart' },
+          plugins: {
+            legend: { display: false },
+            tooltip: { ...tooltipBase, displayColors: false, callbacks: { label: (ctx: any) => { const e = data.evolucion[ctx.dataIndex]; return e ? `${Math.round(e.mediana)} días típicos · ${e.n} intervalos` : ''; } } },
+            datalabels: { display: false },
+          },
+          scales: escalas as any,
+        },
+      });
+    }
+  }
+
+  $effect(() => {
+    if (activeTab !== 'ciclo') return;
+    cicloData;
+    void tick().then(() => buildCicloCharts());
+  });
+
   $effect(() => {
     facturasRec;
     recPeriod;
@@ -1129,7 +1531,15 @@
     computeRecurrencia();
   });
 
-  onDestroy(() => { if (chartInstance) chartInstance.destroy(); });
+  onDestroy(() => {
+    if (chartInstance) chartInstance.destroy();
+    if (demandaChart) demandaChart.destroy();
+    if (demandaTiposChart) demandaTiposChart.destroy();
+    if (demandaProdChart) demandaProdChart.destroy();
+    if (cicloChart) cicloChart.destroy();
+    if (cicloSegChart) cicloSegChart.destroy();
+    if (cicloEvoChart) cicloEvoChart.destroy();
+  });
 
   onMount(() => {
     const d = getDefaultDates();
@@ -1140,7 +1550,7 @@
 </script>
 
 <div class="estadisticas">
-  {#if activeTab !== 'formas-pago'}
+  {#if activeTab !== 'formas-pago' && activeTab !== 'demanda' && activeTab !== 'ciclo'}
   <div class="est-toolbar">
     <div class="preset-row">
       <button class="preset-btn" onclick={() => setPreset('7days')} class:preset-active={rangeDays === 7}>7d</button>
@@ -1176,7 +1586,9 @@
     <button role="tab" aria-selected={activeTab === 'ventas'} class="est-tab" class:active={activeTab === 'ventas'} onclick={() => switchTab('ventas')}>📊 Ventas</button>
     <button role="tab" aria-selected={activeTab === 'entregas'} class="est-tab" class:active={activeTab === 'entregas'} onclick={() => switchTab('entregas')}>🚚 Tiempos de entrega</button>
     <button role="tab" aria-selected={activeTab === 'formas-pago'} class="est-tab" class:active={activeTab === 'formas-pago'} onclick={() => switchTab('formas-pago')}>💳 Formas de pago</button>
-    {#if rangeDays > 0 && activeTab !== 'formas-pago'}
+    <button role="tab" aria-selected={activeTab === 'demanda'} class="est-tab" class:active={activeTab === 'demanda'} onclick={() => switchTab('demanda')}>📈 Curva de demanda</button>
+    <button role="tab" aria-selected={activeTab === 'ciclo'} class="est-tab" class:active={activeTab === 'ciclo'} onclick={() => switchTab('ciclo')}>🔁 Ciclo de compra</button>
+    {#if rangeDays > 0 && activeTab !== 'formas-pago' && activeTab !== 'demanda' && activeTab !== 'ciclo'}
       <span class="range-info">{rangeDays}d · cohorte por entrega real</span>
     {/if}
   </div>
@@ -1736,6 +2148,288 @@
     {/if}
   </div>
   {/if}
+  {:else if activeTab === 'demanda'}
+  <!-- ── TAB CURVA DE DEMANDA ── -->
+  <div class="fp-toolbar">
+    <div class="rec-seg" role="group" aria-label="Ventana histórica">
+      <button class:active={demandaVentana === '6m'} onclick={() => (demandaVentana = '6m')}>6 meses</button>
+      <button class:active={demandaVentana === '12m'} onclick={() => (demandaVentana = '12m')}>12 meses</button>
+      <button class:active={demandaVentana === '24m'} onclick={() => (demandaVentana = '24m')}>24 meses</button>
+      <button class:active={demandaVentana === 'all'} onclick={() => (demandaVentana = 'all')}>Toda</button>
+    </div>
+    <span class="range-info">Pronóstico: próximas {DEMANDA_HORIZONTE} semanas · por semana (lunes)</span>
+    <button class="est-info-btn" onclick={() => (infoModal = 'demanda')} title="Cómo se calcula" aria-label="Cómo se calcula la curva de demanda">ⓘ Cómo se calcula</button>
+    <button class="btn btn-sm btn-icon" onclick={() => loadDemanda(true)} title="Recargar demanda" disabled={demandaLoading}>🔄</button>
+  </div>
+
+  {#if demandaLoading && !demandaLoaded}
+    <div class="chart-empty">Cargando curva de demanda…</div>
+  {:else if demandaError && !demandaLoaded}
+    <div class="chart-empty">⚠️ {demandaError} <button class="btn btn-sm btn-primary" onclick={() => loadDemanda(true)}>Reintentar</button></div>
+  {:else if !demandaData}
+    <div class="chart-empty">Cargando…</div>
+  {:else if demandaData.semanasHist === 0}
+    <div class="chart-empty">Sin historial suficiente para proyectar (hacen falta pedidos en semanas anteriores a la actual).</div>
+  {:else}
+  {#if demandaTruncada}
+    <p class="rec-note">⚠️ Se alcanzó el tope de {DEMANDA_LIMIT} facturas: la historia puede estar recortada a los pedidos más recientes.</p>
+  {/if}
+  <div class="ent-kpis">
+    <div class="kpi-card kpi-main" title="Suma del pronóstico de pedidos de las próximas semanas">
+      <span class="kpi-label">Pedidos próximos {DEMANDA_HORIZONTE} sem</span>
+      <span class="kpi-value">~{fmtNum(demandaData.pedidosProximas12)}</span>
+      <span class="kpi-sub">prom. {fmtNum(demandaData.pedidosProximas12 / DEMANDA_HORIZONTE)}/sem</span>
+    </div>
+    <div class="kpi-card" title="Unidades (ítems de producto) pronosticadas por semana">
+      <span class="kpi-label">Unidades/semana (proy.)</span>
+      <span class="kpi-value">~{fmtNum(demandaData.unidadesProximas12 / DEMANDA_HORIZONTE)}</span>
+      <span class="kpi-sub">{fmtNum(demandaData.unidadesProximas12)} en {DEMANDA_HORIZONTE} sem · hist. {fmtNum(demandaData.promUnidadesSemanal)}/sem</span>
+    </div>
+    <div class="kpi-card" title="Pronóstico vs las últimas 12 semanas ya ocurridas">
+      <span class="kpi-label">Δ pedidos vs últ. 12 sem</span>
+      <span class="kpi-value">{fmtDelta(demandaData.deltaPedidosPct)}</span>
+      <span class="kpi-sub">unidades {fmtDelta(demandaData.deltaUnidadesPct)}</span>
+    </div>
+    <div class="kpi-card" title="Semana con mayor cantidad de pedidos pronosticada">
+      <span class="kpi-label">Semana pico</span>
+      <span class="kpi-value">{demandaData.picoLabel}</span>
+      <span class="kpi-sub">~{fmtNum(demandaData.picoPedidos)} pedidos</span>
+    </div>
+    <div class="kpi-card" title="Error promedio del backtest: se entrenó hasta 12 semanas atrás y se comparó el pronóstico contra lo que realmente pasó. Menor es mejor.">
+      <span class="kpi-label">Precisión estimada</span>
+      <span class="kpi-value">{demandaData.mapePedidos != null ? demandaData.mapePedidos.toFixed(0) + '% err' : '—'}</span>
+      <span class="kpi-sub">{demandaData.metodoPedidos}</span>
+    </div>
+  </div>
+
+  <div class="rec-interpretacion"><strong>Qué se viene:</strong> {demandaData.interpretacion}</div>
+
+  <div class="est-chart-container">
+    <h3>Pedidos por semana — historia y pronóstico</h3>
+    <p class="rec-note">Barras = pedidos reales por semana. Línea punteada naranja = pronóstico ({demandaData.metodoPedidos.toLowerCase()}); la banda es el rango probable según el error histórico. La semana en curso no entra al cálculo (está incompleta).</p>
+    <div class="chart-wrap">
+      <canvas bind:this={demandaCanvas}></canvas>
+    </div>
+  </div>
+
+  <div class="est-chart-container">
+    <h3>Unidades por tipo de pedido</h3>
+    <p class="rec-note">Lo que hay que preparar en el taller: cada tipo se pronostica por separado ({demandaData.metodoUnidades.toLowerCase()} en el total). Línea sólida = historia, punteada = próximas {DEMANDA_HORIZONTE} semanas. Próximas 4 semanas: {demandaPorTipo4Txt}.</p>
+    <div class="chart-wrap">
+      <canvas bind:this={demandaTiposCanvas}></canvas>
+    </div>
+  </div>
+
+  <div class="est-chart-container">
+    <h3>Productos que más se van a mover (top 10)</h3>
+    <p class="rec-note">Producto exacto (descripción canónica, fusiones unificadas), no categoría. Cada producto con historia suficiente (≥10 unidades y ≥3 semanas con venta) se pronostica por separado: sólido = historia, punteado = próximas {DEMANDA_HORIZONTE} semanas. Elegibles: {demandaData.productosElegibles}.</p>
+    <div class="chart-wrap">
+      {#if demandaData.productos.length > 0}
+        <canvas bind:this={demandaProdCanvas}></canvas>
+      {:else}
+        <div class="chart-empty">Ningún producto tiene historia suficiente para pronosticar (mínimo 10 unidades en ≥3 semanas).</div>
+      {/if}
+    </div>
+  </div>
+
+  <div class="est-monthly">
+    <h3>Forecast por producto — qué preparar</h3>
+    <p class="rec-note">Ranking por unidades proyectadas en {DEMANDA_HORIZONTE} semanas. Δ% contra las últimas 12 semanas reales. La participación es sobre el total proyectado de productos elegibles.</p>
+    {#if demandaData.productos.length === 0}
+      <div class="chart-empty">Sin productos elegibles para pronosticar</div>
+    {:else}
+    <div class="est-table-wrap">
+      <table class="est-table dem-table">
+        <thead>
+          <tr>
+            <th>Producto</th><th class="td-r">Hist. últ. 12 sem</th><th class="td-r">Proyectado 12 sem</th>
+            <th class="td-r">Δ%</th><th class="td-r">Proyectado 4 sem</th><th class="td-r">Participación</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each demandaData.productos.slice(0, 20) as p, i}
+            <tr class:dem-alto={i === 0} title={i === 0 ? 'El producto que más se va a mover' : undefined}>
+              <td class="monthly-month">{p.producto}</td>
+              <td class="td-r">{fmtNum(p.unidadesHist12)}</td>
+              <td class="td-r"><strong>~{fmtNum(p.forecast12)}</strong></td>
+              <td class="td-r" style="color: {p.deltaPct == null ? '#888' : p.deltaPct > 0 ? '#27ae60' : p.deltaPct < 0 ? '#e74c3c' : '#888'}">{fmtDelta(p.deltaPct)}</td>
+              <td class="td-r">~{fmtNum(p.forecast4)}</td>
+              <td class="td-r">{p.participacionPct.toFixed(1)}%</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+    {/if}
+  </div>
+
+  <div class="est-monthly">
+    <h3>Semana a semana (pronóstico)</h3>
+    <p class="rec-note">Filas en naranja = pedido por encima del promedio histórico + 1 desvío: semanas para tener material y manos listas. Cohorte por fecha de creación del pedido; se excluyen las no confirmadas{#if demandaData.sinFecha > 0} y {demandaData.sinFecha} sin fecha identificable{/if}.</p>
+    <div class="est-table-wrap">
+      <table class="est-table dem-table">
+        <thead>
+          <tr>
+            <th>Semana</th><th class="td-r">Pedidos est.</th><th class="td-r">Rango probable</th><th class="td-r">Unidades</th>
+            <th class="td-r">Entelado</th><th class="td-r">Sin tela</th><th class="td-r">Pintura</th><th class="td-r">Rollo</th><th class="td-r">Otros</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each demandaData.fcWeeks as w}
+            <tr class:dem-alto={w.alto} title={w.alto ? 'Por encima del promedio histórico' : undefined}>
+              <td class="monthly-month">{w.label}</td>
+              <td class="td-r">~{fmtNum(w.pedidos)}</td>
+              <td class="td-r">{fmtNum(w.pedidosLow)} – {fmtNum(w.pedidosHigh)}</td>
+              <td class="td-r">{fmtNum(w.unidades)}</td>
+              <td class="td-r">{fmtNum(w.porTipo.entelado)}</td>
+              <td class="td-r">{fmtNum(w.porTipo.sin_tela)}</td>
+              <td class="td-r">{fmtNum(w.porTipo.pintura)}</td>
+              <td class="td-r">{fmtNum(w.porTipo.rollo)}</td>
+              <td class="td-r">{fmtNum(w.porTipo.otros)}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {/if}
+  {:else if activeTab === 'ciclo'}
+  <!-- ── TAB CICLO DE COMPRA ── -->
+  <div class="fp-toolbar">
+    <div class="rec-seg" role="group" aria-label="Período de análisis">
+      <button class:active={cicloPeriodo === '6m'} onclick={() => (cicloPeriodo = '6m')}>6 meses</button>
+      <button class:active={cicloPeriodo === '12m'} onclick={() => (cicloPeriodo = '12m')}>12 meses</button>
+      <button class:active={cicloPeriodo === '24m'} onclick={() => (cicloPeriodo = '24m')}>24 meses</button>
+      <button class:active={cicloPeriodo === 'all'} onclick={() => (cicloPeriodo = 'all')}>Toda la historia</button>
+    </div>
+    <span class="range-info">Compra = día único con ≥1 factura · típico = mediana de intervalos propios</span>
+    <button class="est-info-btn" onclick={() => (infoModal = 'ciclo')} title="Cómo se calcula" aria-label="Cómo se calcula el ciclo de compra">ⓘ Cómo se calcula</button>
+    <button class="btn btn-sm btn-icon" onclick={loadData} title="Recargar datos" disabled={loading}>🔄</button>
+  </div>
+
+  {#if loading && facturasRec.length === 0}
+    <div class="chart-empty">Cargando compras…</div>
+  {:else if cicloData.clientesActivosPeriodo === 0}
+    <div class="chart-empty">Sin clientes con compras identificadas en el período.</div>
+  {:else}
+  <div class="ent-kpis">
+    <div class="kpi-card kpi-main" title="Mediana de todos los intervalos entre compras consecutivas cerrados en el período. La mitad de los intervalos fue más corta que esto.">
+      <span class="kpi-label">Intervalo típico</span>
+      <span class="kpi-value">{cicloData.intervaloMediana != null ? Math.round(cicloData.intervaloMediana) + ' d' : '—'}</span>
+      <span class="kpi-sub">mediana · prom. {cicloData.intervaloPromedio != null ? cicloData.intervaloPromedio.toFixed(1) + ' d' : '—'} · {cicloData.intervalosN} intervalos</span>
+    </div>
+    <div class="kpi-card" title="Solo 1 de cada 10 intervalos supera este valor (p90). El p10 marca el piso típico.">
+      <span class="kpi-label">Dispersión (p10–p90)</span>
+      <span class="kpi-value">{cicloData.p10 != null ? Math.round(cicloData.p10) + '–' + Math.round(cicloData.p90 ?? 0) + ' d' : '—'}</span>
+      <span class="kpi-sub">90% de los ciclos dentro de ese rango</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Intervalos ≤ 30 días</span>
+      <span class="kpi-value">{cicloData.pctLe30.toFixed(1)}%</span>
+      <span class="kpi-sub">de {cicloData.intervalosN} intervalos cerrados</span>
+    </div>
+    <div class="kpi-card" title="Ya pasaron el 80% de su ciclo típico: deberían volver pronto.">
+      <span class="kpi-label">Por vencer</span>
+      <span class="kpi-value">{cicloData.porVencerN}</span>
+      <span class="kpi-sub">{formatCurrency(cicloData.facturacionPorVencer)} en el período</span>
+    </div>
+    <div class="kpi-card ciclo-kpi-vencido" title="Superaron 1,5× su ciclo típico sin volver a comprar.">
+      <span class="kpi-label">Vencidos</span>
+      <span class="kpi-value">{cicloData.vencidosN}</span>
+      <span class="kpi-sub">{formatCurrency(cicloData.facturacionVencidos)} en el período</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Con ciclo definido</span>
+      <span class="kpi-value">{cicloData.clientesConCiclo}</span>
+      <span class="kpi-sub">de {cicloData.clientesActivosPeriodo} activos en el período</span>
+    </div>
+  </div>
+
+  <div class="rec-interpretacion"><strong>Ciclo de compra:</strong> {cicloData.interpretacion}</div>
+
+  <div class="est-chart-container">
+    <h3>Distribución de intervalos entre compras</h3>
+    <p class="rec-note">Cada barra: cantidad de veces que un cliente volvió en ese rango de días. El “típico” es la mediana: si la mayoría de tus intervalos está a la izquierda, tus clientes vuelven rápido.</p>
+    <div class="chart-wrap">
+      <canvas bind:this={cicloCanvas}></canvas>
+    </div>
+  </div>
+
+  <div class="ent-grid">
+    <div class="est-chart-container">
+      <h3>Clientes por segmento de ciclo</h3>
+      <p class="rec-note">Según la mediana propia de cada cliente (los de una sola compra van a “Sin ciclo / única”).</p>
+      <div class="chart-wrap">
+        <canvas bind:this={cicloSegCanvas}></canvas>
+      </div>
+    </div>
+    <div class="est-chart-container">
+      <h3>Evolución del intervalo típico</h3>
+      <p class="rec-note">Mediana mensual de los intervalos que cerraron ese mes. Si sube, tus clientes están tardando más en volver.</p>
+      <div class="chart-wrap">
+        {#if cicloData.evolucion.length > 0}
+          <canvas bind:this={cicloEvoCanvas}></canvas>
+        {:else}
+          <div class="chart-empty">Sin intervalos cerrados en el período</div>
+        {/if}
+      </div>
+    </div>
+  </div>
+
+  <div class="est-monthly">
+    <div class="rec-head">
+      <h3>Clientes según su ciclo ({cicloClientesVis.length})</h3>
+      <div class="rec-controls">
+        <div class="rec-seg" role="group" aria-label="Filtrar por estado">
+          <button class:active={cicloFiltro === 'todos'} onclick={() => (cicloFiltro = 'todos')}>Todos</button>
+          <button class:active={cicloFiltro === 'por-vencer'} onclick={() => (cicloFiltro = 'por-vencer')}>Por vencer</button>
+          <button class:active={cicloFiltro === 'vencido'} onclick={() => (cicloFiltro = 'vencido')}>Vencidos</button>
+          <button class:active={cicloFiltro === 'al-dia'} onclick={() => (cicloFiltro = 'al-dia')}>Al día</button>
+          <button class:active={cicloFiltro === 'sin-ciclo'} onclick={() => (cicloFiltro = 'sin-ciclo')}>Sin ciclo</button>
+        </div>
+        <input
+          class="fp-search"
+          type="search"
+          placeholder="Buscar cliente…"
+          aria-label="Buscar cliente"
+          bind:value={cicloQuery}
+        />
+      </div>
+    </div>
+    <p class="rec-note">Ordenados por ratio (días desde la última compra ÷ su ciclo típico): primero los más atrasados. “Ciclo global” = cliente con menos de 2 intervalos propios, se marca con su intervalo en la columna. Se excluyen {cicloData.facturasSinCliente} facturas sin cliente{#if cicloData.sinFecha > 0} y {cicloData.sinFecha} sin fecha válida{/if}; historia limitada a las últimas 20.000 facturas. El gap en curso de clientes recientes todavía no cerró, por eso pueden figurar “al día”.</p>
+    {#if cicloClientesVis.length === 0}
+      <div class="chart-empty">Ningún cliente coincide con el filtro.</div>
+    {:else}
+      <div class="est-table-wrap">
+        <table class="est-table ciclo-table">
+          <thead>
+            <tr>
+              <th>Cliente</th><th>Estado</th><th class="td-r">Compras</th><th class="td-r">Última compra</th>
+              <th class="td-r">Desde última</th><th class="td-r">Ciclo típico</th><th class="td-r">Próxima est.</th><th class="td-r">Facturación per.</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each cicloClientesVis.slice(0, 100) as c}
+              <tr>
+                <td>{c.nombre}{#if c.tipicoFuente === 'global'} <span class="man-tag" title="Ciclo típico global: este cliente tiene menos de 2 intervalos propios">global</span>{/if}</td>
+                <td><span class="ciclo-badge {c.estado}">{CICLO_ESTADO_LABEL[c.estado]}</span></td>
+                <td class="td-r">{c.comprasPeriodo}</td>
+                <td class="td-r">{formatFechaMs(c.ultima)}</td>
+                <td class="td-r">{c.diasDesdeUltima} d{#if c.ratio != null} · {c.ratio.toFixed(1)}×{/if}</td>
+                <td class="td-r">{c.tipico != null ? Math.round(c.tipico) + ' d' : '—'}</td>
+                <td class="td-r">{c.proximaEsperada != null ? formatFechaMs(c.proximaEsperada) : '—'}</td>
+                <td class="td-r">{formatCurrency(c.facturacionPeriodo)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+      {#if cicloClientesVis.length > 100}
+        <p class="rec-note">Mostrando 100 de {cicloClientesVis.length}: acotá con la búsqueda o el filtro de estado.</p>
+      {/if}
+    {/if}
+  </div>
+  {/if}
   {:else}
   <!-- ── TAB FORMAS DE PAGO ── -->
   <div class="fp-toolbar">
@@ -1854,6 +2548,87 @@
     </div>
   {/if}
   {/if}
+
+  <Modal open={infoModal === 'demanda'} title="Cómo se calcula la curva de demanda" subtitle="Pronóstico semanal de pedidos, unidades por tipo y por producto exacto (12 semanas)." size="lg" onclose={() => (infoModal = null)}>
+    <div class="info-body">
+      <h4>1. Qué se cuenta</h4>
+      <ul>
+        <li>Solo facturas <strong>activas</strong>: se excluyen las marcadas <code>NO_CONFIRMADO</code>.</li>
+        <li>Fecha del pedido: <code>created_at</code> o, si falta, <code>fecha</code>. Se agrupa por <strong>semana calendario (lunes)</strong>.</li>
+        <li>La <strong>semana en curso no entra</strong> al cálculo (está incompleta y sesgaría a la baja). Las semanas sin ventas cuentan como <strong>0</strong>, no se saltean.</li>
+        <li>Unidades: solo ítems de producto real. Se excluyen descuentos, promociones negativas y notas con cantidad 0.</li>
+      </ul>
+
+      <h4>2. Por tipo y por producto</h4>
+      <ul>
+        <li><strong>Por tipo</strong>: cada ítem se clasifica en entelado, sin tela, pintura, rollo u otros por su variante (lienzo/lona/doble/sin tela…) y, si no hay, por palabras clave (rollo, pintura, bastidor).</li>
+        <li><strong>Por producto exacto</strong>: se usa la descripción <strong>canónica</strong> — si fusionaste productos, los textos viejos se contabilizan en el producto destino (mismo criterio que Top Productos).</li>
+        <li>Un producto entra al ranking solo si tiene historia suficiente: <strong>≥10 unidades, ≥3 semanas con venta y ≥8 semanas</strong> desde su primera aparición. El esporádico queda fuera del ranking, pero sigue sumando en los totales por tipo.</li>
+      </ul>
+
+      <h4>3. El pronóstico: Holt-Winters</h4>
+      <p>Cada serie (pedidos, unidades totales, cada tipo y cada producto) se proyecta por separado con <strong>Holt-Winters aditivo</strong>: combina tres componentes — <strong>nivel</strong> (promedio reciente), <strong>tendencia</strong> (si viene subiendo o bajando) y <strong>estacionalidad anual</strong> (semana 52 vs. semana 1, solo si hay ≥65 semanas: un cuarto de segundo año). La tendencia se amortigua (φ=0,92) para que no se dispare lejos, y los índices estacionales se suavizan entre semanas vecinas porque con poca historia cada semana tiene 1–2 observaciones ruidosas. Entrenamiento: últimas <strong>156 semanas</strong> (3 años).</p>
+
+      <h4>4. Qué método se usa de verdad (backtest)</h4>
+      <p>Antes de pronosticar, el método se valida contra el pasado: se entrena hasta 12 semanas atrás (dos tramos de 12 si hay ≥96 semanas) y se mide el error contra lo que realmente pasó. Se comparan Holt-Winters, el estacional naíf (repetir el año anterior) y el promedio de las últimas 52 semanas. Se usa Holt-Winters <strong>salvo que su error sea más del 30% peor</strong> que la mejor alternativa. El KPI “Precisión estimada” es ese error de backtest (MAPE) de pedidos.</p>
+
+      <h4>5. La banda naranja</h4>
+      <p>Holt-Winters no produce un intervalo por sí solo: la banda es el error típico del backtest (RMSE) centrado en el pronóstico, ensanchándose con el horizonte (×√semana). Las semanas reales quedan dentro en la mayoría de los casos, pero no es una garantía.</p>
+
+      <details>
+        <summary>Parámetros técnicos</summary>
+        <p>α (nivel) = 0,15 · β (tendencia) = 0,04 · γ (estacionalidad) = 0,10 · φ (amortiguación) = 0,92 · período estacional = 52 semanas · suavizado estacional circular ±2 semanas con pesos 1-2-3-2-1. Horizonte: 12 semanas, sin valores negativos.</p>
+      </details>
+
+      <h4>6. Limitaciones</h4>
+      <ul>
+        <li>Historia limitada a las últimas <strong>3.000 facturas con ítems</strong> traídas del servidor (si se alcanza el tope, la pantalla avisa).</li>
+        <li>La ventana histórica visible (6/12/24m) solo afecta al gráfico: el pronóstico siempre usa el entreno completo.</li>
+        <li>Cambios bruscos del negocio (cliente nuevo grande, estacionalidad nueva) tardan en reflejarse: el modelo es suavizado a propósito.</li>
+      </ul>
+    </div>
+  </Modal>
+
+  <Modal open={infoModal === 'ciclo'} title="Cómo se calcula el ciclo de compra" subtitle="Cada cuánto vuelve cada cliente y quiénes están por vencer según su propio ritmo." size="lg" onclose={() => (infoModal = null)}>
+    <div class="info-body">
+      <h4>1. Qué es una “compra”</h4>
+      <ul>
+        <li>Una <strong>ocasión</strong>: un día en el que el cliente tiene ≥1 factura. Dos facturas el mismo día cuentan como <strong>una</strong> compra.</li>
+        <li>Fecha: <code>fecha</code> de la factura (la misma definición que usa Recurrencia de clientes, para que los números coincidan).</li>
+        <li>Se excluyen facturas sin cliente identificado, sin fecha válida o con fecha futura. Historia: últimas <strong>20.000 facturas</strong>.</li>
+      </ul>
+
+      <h4>2. Intervalos y ciclo típico</h4>
+      <ul>
+        <li><strong>Intervalo</strong> = días entre dos compras consecutivas del mismo cliente. Para la distribución cuentan solo intervalos <strong>cerrados dentro del período</strong> elegido (6/12/24m/toda).</li>
+        <li><strong>Ciclo típico global</strong>: mediana de todos esos intervalos (la mitad fue más corta). Se muestra también el promedio y el rango p10–p90.</li>
+        <li><strong>Ciclo típico de cada cliente</strong>: mediana de <em>sus</em> intervalos que cerraron en el período (si está inactivo en el período, sus últimos 6 intervalos). La mediana es robusta: una pausa larguísima no le arruina el “típico” como haría un promedio.</li>
+        <li>Si un cliente tiene menos de 2 intervalos propios, su típico es el <strong>global</strong> y la tabla lo marca con la etiqueta “global”; si no hay intervalos en absoluto, queda <strong>sin ciclo</strong>.</li>
+      </ul>
+
+      <h4>3. Estado: al día, por vencer, vencido</h4>
+      <p>Se compara el tiempo ya transcurrido desde su última compra contra <strong>su</strong> ciclo típico: <code>ratio = días desde la última compra ÷ ciclo típico</code>.</p>
+      <ul>
+        <li><strong>Al día</strong>: ratio &lt; 0,8 (todavía no le toca).</li>
+        <li><strong>Por vencer</strong>: 0,8–1,5 (ya pasó el 80% de su ciclo: debería volver pronto).</li>
+        <li><strong>Vencido</strong>: &gt; 1,5 (superó 1,5× su propio ritmo sin volver).</li>
+      </ul>
+      <p>La <strong>próxima compra esperada</strong> es simplemente última compra + su ciclo típico. Un cliente mensual no se juzga con la vara de uno semanal.</p>
+
+      <h4>4. Segmentos y evolución</h4>
+      <ul>
+        <li><strong>Segmento</strong> según el típico propio: semanal ≤10 días, quincenal ≤20, mensual ≤45, bimestral ≤75, trimestral+ más de 75; los de típico global o sin intervalos van a “Sin ciclo / única”.</li>
+        <li><strong>Evolución</strong>: por cada mes, la mediana de los intervalos que <em>cerraron</em> ese mes. Si la línea sube, tus clientes están tardando más en volver.</li>
+      </ul>
+
+      <h4>5. Limitaciones</h4>
+      <ul>
+        <li>El intervalo <strong>en curso</strong> (desde la última compra hasta hoy) todavía no cerró: por eso un cliente recién comprado figura “al día” aunque, si no vuelve, después aparecerá como por vencer. Es esperable, no un error.</li>
+        <li>Clientes con muy pocas compras tienen típicos poco confiables: por eso se marca la fuente “global”.</li>
+        <li>La facturación asociada a por vencer/vencidos es la del período elegido, no una pérdida: es el volumen que esos clientes ya te compraban y hoy están demorando en repetir.</li>
+      </ul>
+    </div>
+  </Modal>
 </div>
 
 <style>
@@ -2303,4 +3078,52 @@
     font-weight: 500;
     opacity: 0.8;
   }
+
+  /* ── Tab curva de demanda ── */
+  .dem-table td:first-child { width: auto; }
+  .dem-alto td { background: color-mix(in srgb, #e67e22 12%, var(--bg-card)); }
+  .dem-alto td:first-child { color: #b25f16; }
+
+  /* ── Tab ciclo de compra ── */
+  .ciclo-kpi-vencido { border-left: 0.214rem solid #e74c3c; }
+  .ciclo-table td:first-child { width: auto; }
+  .ciclo-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.143rem 0.5rem;
+    border-radius: 1rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    white-space: nowrap;
+    background: var(--bg-page);
+    color: var(--text-secondary);
+  }
+  .ciclo-badge.al-dia { background: color-mix(in srgb, #27ae60 14%, var(--bg-card)); color: #1e8449; }
+  .ciclo-badge.por-vencer { background: color-mix(in srgb, #e67e22 16%, var(--bg-card)); color: #b25f16; }
+  .ciclo-badge.vencido { background: color-mix(in srgb, #e74c3c 14%, var(--bg-card)); color: #c0392b; }
+  .ciclo-badge.sin-ciclo { background: var(--bg-page); color: var(--text-muted); }
+
+  /* ── Botón y modal de metodología ── */
+  .est-info-btn {
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    border-radius: 1.143rem;
+    padding: 0.357rem 0.714rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-family: inherit;
+    white-space: nowrap;
+  }
+  .est-info-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-light); }
+  .info-body { font-size: 0.85rem; line-height: 1.55; color: var(--text-secondary); }
+  .info-body h4 { margin: 0.857rem 0 0.286rem; font-size: 0.9rem; color: var(--text-primary); }
+  .info-body h4:first-child { margin-top: 0; }
+  .info-body p { margin: 0.286rem 0; }
+  .info-body ul { margin: 0.286rem 0; padding-left: 1.2rem; }
+  .info-body li { margin: 0.214rem 0; }
+  .info-body code { background: var(--bg-page); padding: 0.071rem 0.3rem; border-radius: 0.214rem; font-size: 0.8rem; }
+  .info-body details { margin-top: 0.571rem; }
+  .info-body summary { cursor: pointer; font-weight: 600; color: var(--accent); font-size: 0.82rem; }
 </style>

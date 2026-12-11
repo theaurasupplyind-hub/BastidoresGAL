@@ -51,6 +51,19 @@
 
   let heartbeatId: ReturnType<typeof setInterval> | undefined;
   let stationsPollId: ReturnType<typeof setInterval> | undefined;
+  // Keep-alive perezoso para Panel y Mapa: se montan la primera vez que se
+  // visitan y después quedan ocultos (como Kanban/Facturación), así volver
+  // a entrar no dispara otra carga completa.
+  let visitedTabs = $state<Set<string>>(new Set([appStore.currentTab]));
+  $effect(() => {
+    const t = appStore.currentTab;
+    if (!visitedTabs.has(t)) {
+      const s = new Set(visitedTabs);
+      s.add(t);
+      visitedTabs = s;
+    }
+  });
+
   let config = $state<any>({});
   let showUpdate = $state(false);
   let updateVersion = $state('');
@@ -263,6 +276,16 @@
       <div class="tab-contents" class:tab-oculto={appStore.currentTab !== 'facturacion'}>
         <Facturacion bind:this={facturacionRef} />
       </div>
+      <div class="tab-contents" class:tab-oculto={appStore.currentTab !== 'mapa'}>
+        {#if visitedTabs.has('mapa')}
+          <MapaClientes />
+        {/if}
+      </div>
+      <div class="tab-contents" class:tab-oculto={appStore.currentTab !== 'panel-control'}>
+        {#if visitedTabs.has('panel-control')}
+          <PanelControl />
+        {/if}
+      </div>
       {#if appStore.currentTab === 'ficha-semanal'}
         <FichaSemanal />
       {:else if appStore.currentTab === 'revision-comprobantes'}
@@ -277,8 +300,6 @@
         <GastoRapido />
       {:else if appStore.currentTab === 'clientes'}
         <Clientes />
-      {:else if appStore.currentTab === 'mapa'}
-        <MapaClientes />
       {:else if appStore.currentTab === 'pagos'}
         <Pagos />
       {:else if appStore.currentTab === 'estadisticas'}
@@ -293,8 +314,6 @@
         <Caja />
       {:else if appStore.currentTab === 'print-agent'}
         <PrintAgent />
-      {:else if appStore.currentTab === 'panel-control'}
-        <PanelControl />
       {/if}
     </main>
 

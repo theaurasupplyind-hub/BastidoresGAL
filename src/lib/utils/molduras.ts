@@ -148,7 +148,14 @@ function stripDimsText(text: string, raw: string): string {
 }
 
 export function extractBastidorDimsFromDesc(desc: string): { w: number; h: number; grosor: number | null } | null {
-  const all = [...desc.matchAll(new RegExp(DIMS_3_RE.source, 'g'))];
+  // El par "N x M" de la promo no es la medida del bastidor: se lo excluye por
+  // posición (el que viene tras "promo"), no por tamaño. El filtro anterior
+  // (>= 15) descartaba bastidores chicos reales como 10x10.
+  const promoM = desc.match(/promo[^0-9]*\d+\s*[xX×]\s*\d+/i);
+  const promoStart = promoM?.index ?? -1;
+  const promoEnd = promoM && promoM.index !== undefined ? promoM.index + promoM[0].length : -1;
+  const all = [...desc.matchAll(new RegExp(DIMS_3_RE.source, 'g'))]
+    .filter(c => !((c.index ?? -1) >= promoStart && (c.index ?? -1) < promoEnd));
   const real = all
     .map(c => {
       const grosor = parseNum(c[3]);
@@ -158,9 +165,38 @@ export function extractBastidorDimsFromDesc(desc: string): { w: number; h: numbe
         grosor: Number.isNaN(grosor) ? null : grosor,
       };
     })
-    .filter(d => Math.max(d.w, d.h) >= 15);
+    .filter(d => Number.isFinite(d.w) && Number.isFinite(d.h) && d.w > 0 && d.h > 0);
   if (real.length > 0) return real[real.length - 1];
   return null;
+}
+
+export interface PromoConfirmInfo {
+  descripcion: string;
+  cantidad: number;
+  n: number | null;
+  m: number | null;
+  effQty: number | null;
+  dims: { w: number; h: number; grosor: number | null } | null;
+}
+
+// Por ahora la única promo aceptada sin preguntar es "Promo 2 x 1". Cualquier
+// otra promo (o una sin N x M interpretable) devuelve la info para que
+// Facturación pida confirmación mostrando el cálculo: en producción se hacen
+// N bastidores por unidad (N x cantidad del ítem).
+export function promoRequiereConfirmacion(desc: string, itemCantidad: number): PromoConfirmInfo | null {
+  if (!/promo/i.test(desc)) return null;
+  const m = desc.match(/promo[^0-9]*(\d+)\s*[xX×]\s*(\d+)/i);
+  const n = m ? parseInt(m[1], 10) : null;
+  const mm = m ? parseInt(m[2], 10) : null;
+  if (n === 2 && mm === 1) return null;
+  return {
+    descripcion: desc,
+    cantidad: itemCantidad || 1,
+    n,
+    m: mm,
+    effQty: parsePromoBastidores(desc, itemCantidad),
+    dims: extractBastidorDimsFromDesc(desc),
+  };
 }
 
 export interface CardMaterial {

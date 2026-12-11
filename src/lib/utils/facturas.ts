@@ -12,7 +12,7 @@ export function isNoConfirmado(f: Factura): boolean {
   return f.estado_kanban === NO_CONFIRMADO;
 }
 
-function fechaOrigenFactura(f: Factura): Date | null {
+export function fechaOrigenFactura(f: Factura): Date | null {
   // Prefer created_at (ISO), fallback a fecha DD/MM/YYYY o YYYY-MM-DD
   if (f.created_at) {
     const d = new Date(f.created_at);

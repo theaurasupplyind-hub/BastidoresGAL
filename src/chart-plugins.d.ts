@@ -9,5 +9,6 @@ export interface MonthSection {
 declare module 'chart.js' {
   interface PluginOptionsByType<TType extends ChartType> {
     monthSection?: { sections: MonthSection[] };
+    demandaHoy?: { index: number };
   }
 }

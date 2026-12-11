@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { appStore } from '$lib/stores/appStore.svelte';
   import { cacheStore } from '$lib/stores/cacheStore.svelte';
+  import { replayOutbox } from '$lib/stores/outbox';
   import { api } from '$lib/api/client';
   import * as molduraFormula from '$lib/stores/molduraFormula';
   import type { AppConfig } from '$lib/types';
@@ -65,7 +66,11 @@
   // Precarga al iniciar: UNA llamada para cada lista compartida, que todas las
   // pantallas reutilizan desde la caché (clave única `facturas` para el listado
   // completo de facturas). Fire-and-forget: no bloquea el login.
-  function warmCache() {
+  async function warmCache() {
+    // Primero se reproducen las mutaciones optimistas que quedaron sin ACK
+    // en una sesión anterior (outbox persistente), para precargar ya con
+    // el estado del servidor actualizado.
+    try { await replayOutbox(); } catch {}
     cacheStore.fetch('facturas', () => api.listFacturas({ limit: 2000 }), 300000).catch(() => {});
     cacheStore.fetch('clientes', () => api.listClientes(), 1800000).catch(() => {});
     cacheStore.fetch('productos', () => api.listProductos(), 1800000).catch(() => {});

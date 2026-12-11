@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import Sortable from 'sortablejs';
   import { api, authenticatedFetch } from '$lib/api/client';
   import { appStore } from '$lib/stores/appStore.svelte';
   import { cacheStore } from '$lib/stores/cacheStore.svelte';
   import { mapaStore } from '$lib/stores/mapaStore.svelte';
   import { taskEvents } from '$lib/stores/taskEvents';
+  import { enqueueAndRun, persistOp, runPersistedOp } from '$lib/stores/outbox';
+  import { perfMark } from '$lib/utils/perf';
   import { animate, spring } from 'animejs';
   import FodaModal from '$lib/components/FodaModal.svelte';
   import PagoDialog from '$lib/components/PagoDialog.svelte';
@@ -18,8 +20,9 @@
   // ── Task List (API) ──
   type TaskImageRef = { id: number; created_at?: string | null; url?: string | null };
   type TaskReply = { id: number; task_id: number; text: string; done: boolean; assigned_by: string | null; created_at: string | null; images: TaskImageRef[] };
-  let tasks = $state<Array<{ id: number; text: string; done: boolean; position: number; pinned: boolean; created_at?: string | null; assigned_by: string | null; images: TaskImageRef[]; reply_count?: number }>>([]);
+  let tasks = $state<Array<{ id: number; text: string; done: boolean; position: number; pinned: boolean; kind?: 'task' | 'reminder'; created_at?: string | null; assigned_by: string | null; images: TaskImageRef[]; reply_count?: number }>>([]);
   let loadingTasks = $state(false);
+  let tasksError = $state(false);
   let newTaskText = $state('');
   let imageFileInput = $state<HTMLInputElement>();
   let replyImageFileInput = $state<HTMLInputElement>();
@@ -28,12 +31,33 @@
   let uploadingTaskId = $state<number | null>(null);
   let uploadingReplyKey = $state<string | null>(null);
   let pinningTaskId = $state<number | null>(null);
+  // Animación de check: tareas tachándose (todavía no confirmadas) y recién
+  // marcadas (para el flash al bajar a la zona de hechas). Clave de reply: "taskId:replyId".
+  let checkingIds = $state<Set<number>>(new Set());
+  let justCheckedIds = $state<Set<number>>(new Set());
+  let checkingReplyKeys = $state<Set<string>>(new Set());
+  const checkTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  function reducedMotion(): boolean {
+    try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch { return false; }
+  }
+  function waitTracked(key: string, ms: number): Promise<void> {
+    return new Promise(resolve => {
+      const t = setTimeout(() => { checkTimers.delete(key); resolve(); }, ms);
+      checkTimers.set(key, t);
+    });
+  }
   let selectedImageUrl = $state<string | null>(null);
   let pastedImage = $state<Uint8Array | null>(null);
   let pastedImageUrl = $state<string | null>(null);
   let showTaskTrash = $state(false);
+  // Recordatorios: vista oculta (toggle 🔔 en el header). kind='reminder' en backend.
+  let showReminders = $state(false);
+  let reminders = $state<Array<{ id: number; text: string; done: boolean; position: number; pinned: boolean; kind?: 'task' | 'reminder'; created_at?: string | null; assigned_by: string | null; images: TaskImageRef[]; reply_count?: number }>>([]);
+  let loadingReminders = $state(false);
+  let remindersLoaded = $state(false);
+  let remindersError = $state(false);
   let showFoda = $state(false);
-  let trashTasks = $state<Array<{ id: number; text: string; done: boolean; position: number; pinned: boolean; created_at?: string | null; deleted_at?: string | null; assigned_by: string | null; images: TaskImageRef[] }>>([]);
+  let trashTasks = $state<Array<{ id: number; text: string; done: boolean; position: number; pinned: boolean; kind?: 'task' | 'reminder'; created_at?: string | null; deleted_at?: string | null; assigned_by: string | null; images: TaskImageRef[] }>>([]);
   let loadingTrash = $state(false);
   // Replies (1 nivel, cloud)
   let taskReplies = $state<Map<number, TaskReply[]>>(new Map());
@@ -52,13 +76,14 @@
   let taskModalOpen = $state(false);
   let taskModalTask = $state<Task | null>(null);
   let taskModalConfirmDelete = $state(false);
+  let taskModalKind = $state<'task' | 'reminder'>('task');
   let replyModalOpen = $state(false);
   let replyModalTaskId = $state<number | null>(null);
   let replyModalReply = $state<TaskReply | null>(null);
   let replyModalConfirmDelete = $state(false);
 
   // Tareas como cards reordenables (SortableJS, 1 instancia por grupo)
-  type Task = { id: number; text: string; done: boolean; position: number; pinned: boolean; created_at?: string | null; assigned_by: string | null; images: TaskImageRef[]; reply_count?: number };
+  type Task = { id: number; text: string; done: boolean; position: number; pinned: boolean; kind?: 'task' | 'reminder'; created_at?: string | null; assigned_by: string | null; images: TaskImageRef[]; reply_count?: number };
   let savingOrder = $state(false);
   const SORT_ANIMATION = 180;
 
@@ -81,6 +106,7 @@
   let pinnedZone = $derived(zoneSort(tasks.filter(t => t.pinned)));
   let pendingZone = $derived(zoneSort(tasks.filter(t => !t.pinned && !t.done)));
   let doneZone = $derived(zoneSort(tasks.filter(t => !t.pinned && t.done)));
+  let reminderZone = $derived(zoneSort([...reminders]));
 
   let pinnedZoneEl = $state<HTMLElement | null>(null);
   let pendingZoneEl = $state<HTMLElement | null>(null);
@@ -145,10 +171,11 @@
   // Las zonas se desmontan al abrir la papelera: (re)crear cuando existan
   $effect(() => {
     void showTaskTrash;
+    void showReminders;
     void pinnedZoneEl;
     void pendingZoneEl;
     void doneZoneEl;
-    if (!showTaskTrash) setupZones();
+    if (!showTaskTrash && !showReminders) setupZones();
     else destroyZones();
     return () => destroyZones();
   });
@@ -190,60 +217,185 @@
     return b.id - a.id;
   }));
 
+  // Caché de URLs blob de imágenes ya descargadas: recargar la lista NO
+  // vuelve a bajar las imágenes (la causa principal de lentitud tras cada
+  // check). Se revoca solo al borrar una imagen o al desmontar el panel.
+  const blobUrlCache = new Map<string, string>();
+  function blobCacheKey(taskId: number, imageId: number, replyId?: number): string {
+    return replyId === undefined ? `${taskId}:img:${imageId}` : `${taskId}:reply:${replyId}:${imageId}`;
+  }
+  function evictBlob(taskId: number, imageId: number, replyId?: number) {
+    const key = blobCacheKey(taskId, imageId, replyId);
+    const url = blobUrlCache.get(key);
+    if (url) { URL.revokeObjectURL(url); blobUrlCache.delete(key); }
+  }
+  function pruneBlobCache(validKeys: Set<string>) {
+    // Solo claves de imágenes de tarea: las de respuestas viven en loadReplies.
+    for (const key of [...blobUrlCache.keys()]) {
+      if (key.includes(':img:') && !validKeys.has(key)) evictBlobByKey(key);
+    }
+  }
+  function evictBlobByKey(key: string) {
+    const url = blobUrlCache.get(key);
+    if (url) { URL.revokeObjectURL(url); blobUrlCache.delete(key); }
+  }
+
   async function loadTasks() {
     loadingTasks = true;
+    const t0 = performance.now();
     try {
       const fetched = await api.listTasks();
-      for (const task of tasks) {
-        for (const image of task.images ?? []) {
-          if (image.url?.startsWith('blob:')) URL.revokeObjectURL(image.url);
-        }
-      }
-      tasks = await Promise.all(fetched.map(async task => ({
+      tasksError = false;
+      // Las tareas se muestran ya; las imágenes se completan en segundo plano
+      // (y las ya descargadas salen de la caché blob al instante).
+      tasks = fetched.map(task => ({ ...task, images: task.images ?? [] }));
+      ensureTaskPositions();
+      const validKeys = new Set<string>();
+      for (const task of tasks) for (const img of task.images ?? []) validKeys.add(blobCacheKey(task.id, img.id));
+      // Las imágenes de recordatorios ya cargadas no se podan al recargar tareas
+      for (const r of reminders) for (const img of r.images ?? []) validKeys.add(blobCacheKey(r.id, img.id));
+      pruneBlobCache(validKeys);
+      const withImages = await Promise.all(tasks.map(async task => ({
         ...task,
         images: await addAuthorizedTaskImageUrls(task.id, task.images ?? []),
       })));
-      ensureTaskPositions();
-    } catch { tasks = []; }
-    finally { loadingTasks = false; }
+      // Solo pisar si la lista no cambió mientras descargábamos imágenes,
+      // y sin perder checks optimistas hechos en el medio de la descarga.
+      if (tasks.length === withImages.length && tasks.every((t, i) => t.id === withImages[i].id)) {
+        tasks = withImages.map((wi, i) => {
+          const cur = tasks[i];
+          return cur && (cur.done !== wi.done || (cur as any).pinned !== (wi as any).pinned || cur.text !== wi.text)
+            ? { ...wi, done: cur.done, pinned: (cur as any).pinned, text: cur.text, position: cur.position }
+            : wi;
+        });
+        ensureTaskPositions();
+      }
+    } catch { tasksError = true; }
+    finally { loadingTasks = false; perfMark('panel loadTasks', t0); }
   }
 
   async function addAuthorizedTaskImageUrls(taskId: number, images: TaskImageRef[], replyId?: number): Promise<TaskImageRef[]> {
     return Promise.all(images.map(async image => {
-      if (image.url) return image;
+      if (image.url && !image.url.startsWith('blob:')) return image;
+      const key = blobCacheKey(taskId, image.id, replyId);
+      const cached = blobUrlCache.get(key);
+      if (cached) return { ...image, url: cached };
       try {
         const endpoint = replyId === undefined
           ? api.getTaskImageViewUrl(taskId, image.id)
           : api.getTaskReplyImageViewUrl(taskId, replyId, image.id);
         const response = await authenticatedFetch(endpoint);
         if (!response.ok) return image;
-        return { ...image, url: URL.createObjectURL(await response.blob()) };
+        const url = URL.createObjectURL(await response.blob());
+        blobUrlCache.set(key, url);
+        return { ...image, url };
       } catch {
         return image;
       }
     }));
   }
+  async function loadReminders() {
+    loadingReminders = true;
+    try {
+      const fetched = await api.listTasks('reminder');
+      remindersError = false;
+      reminders = fetched.map(r => ({ ...r, images: r.images ?? [] }));
+      remindersLoaded = true;
+      const withImages = await Promise.all(reminders.map(async r => ({
+        ...r,
+        images: await addAuthorizedTaskImageUrls(r.id, r.images ?? []),
+      })));
+      if (reminders.length === withImages.length && reminders.every((r, i) => r.id === withImages[i].id)) {
+        reminders = withImages;
+      }
+    } catch { remindersError = true; }
+    finally { loadingReminders = false; }
+  }
+
   async function addTask() {
     const t = newTaskText.trim();
     if (!t && !pastedImage) return;
     newTaskText = '';
+    const asReminder = showReminders;
     try {
-      const task = await api.createTask({ text: t || '(imagen)', assigned_by: appStore.user?.user_name || undefined });
+      const task = await api.createTask({ text: t || '(imagen)', assigned_by: appStore.user?.user_name || undefined, kind: asReminder ? 'reminder' : 'task' });
       if (pastedImage) {
         await api.uploadTaskImage(task.id, pastedImage, 'clipboard.webp');
         pastedImage = null;
         if (pastedImageUrl) { URL.revokeObjectURL(pastedImageUrl); pastedImageUrl = null; }
       }
-      await loadTasks();
+      if (asReminder) await loadReminders();
+      else await loadTasks();
     } catch {}
   }
+  function patchTaskLocal(id: number, patch: Partial<Task>) {
+    tasks = tasks.map(t => (t.id === id ? { ...t, ...patch } : t));
+  }
+
+  // FLIP: ejecuta `mutate` (puede mover la card de zona) animando el
+  // desplazamiento entre la posición anterior y la nueva. Sin movimiento
+  // (fijadas al tildar) o con reduced-motion, aplica el cambio directo.
+  async function withFlip(id: number, mutate: () => void) {
+    const root = document.querySelector('.panel-control');
+    const selector = `.task-card-wrap[data-id="${id}"]`;
+    const beforeEl = reducedMotion() ? null : root?.querySelector(selector);
+    const before = beforeEl?.getBoundingClientRect() ?? null;
+    mutate();
+    if (!before) return;
+    await tick();
+    const afterEl = root?.querySelector(selector);
+    if (!afterEl || !(afterEl instanceof HTMLElement)) return;
+    const after = afterEl.getBoundingClientRect();
+    const dy = before.top - after.top;
+    const dx = before.left - after.left;
+    if (Math.abs(dy) < 2 && Math.abs(dx) < 2) return;
+    afterEl.animate(
+      [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0px, 0px)' }],
+      { duration: 450, easing: 'cubic-bezier(.22, 1, .36, 1)' },
+    );
+  }
+
   async function toggleTask(id: number) {
     const task = tasks.find(t => t.id === id);
     if (!task) return;
+    const t0 = performance.now();
+
+    // Desmarcar: vuelta a pendientes con FLIP ascendente, sin tachado previo.
+    if (task.done) {
+      await withFlip(id, () => patchTaskLocal(id, { done: false }));
+      try {
+        await enqueueAndRun({ kind: 'task-done', taskId: id, done: false });
+        perfMark('panel toggleTask uncheck (ack)', t0);
+      } catch {
+        await withFlip(id, () => patchTaskLocal(id, { done: true }));
+      }
+      return;
+    }
+
+    if (checkingIds.has(id)) return;
+    const op = persistOp({ kind: 'task-done', taskId: id, done: true });
+    if (!reducedMotion()) {
+      // 1) Tachado progresivo; la intención ya está persistida en el outbox.
+      checkingIds = new Set(checkingIds).add(id);
+      await waitTracked(`task:${id}`, 380);
+      checkingIds = new Set([...checkingIds].filter(x => x !== id));
+    }
+    // 2) Commit local con deslizamiento hasta la zona de hechas (+ flash).
+    justCheckedIds = new Set(justCheckedIds).add(id);
+    const flashTimer = setTimeout(() => {
+      checkTimers.delete(`flash:${id}`);
+      justCheckedIds = new Set([...justCheckedIds].filter(x => x !== id));
+    }, 700);
+    checkTimers.set(`flash:${id}`, flashTimer);
+    await withFlip(id, () => patchTaskLocal(id, { done: true }));
     try {
-      await api.updateTask(id, { done: !task.done });
-      await loadTasks();
-    } catch {}
+      await runPersistedOp(op);
+      perfMark('panel toggleTask (ack)', t0);
+    } catch {
+      // Rollback animado; la op queda en el outbox y se reproduce al reiniciar.
+      justCheckedIds = new Set([...justCheckedIds].filter(x => x !== id));
+      await withFlip(id, () => patchTaskLocal(id, { done: false }));
+    }
   }
   async function togglePin(id: number) {
     const task = tasks.find(t => t.id === id);
@@ -254,11 +406,12 @@
       return;
     }
     pinningTaskId = id;
+    patchTaskLocal(id, { pinned: willPin } as Partial<Task>);
     try {
-      await api.updateTask(id, { pinned: willPin });
-      await loadTasks();
+      await enqueueAndRun({ kind: 'task-pinned', taskId: id, pinned: willPin });
       appStore.showToast(willPin ? 'Tarea fijada ★' : 'Tarea desfijada', 'success');
     } catch (e: any) {
+      patchTaskLocal(id, { pinned: !willPin } as Partial<Task>);
       const msg = e?.message || String(e);
       if (msg.includes('Máximo 3')) appStore.showToast('Máximo 3 tareas fijadas', 'error');
       else appStore.showToast('Error al fijar: ' + msg, 'error');
@@ -363,16 +516,19 @@
   }
 
   // ── Modal de tarea ──
-  function openTaskModal(task: Task | null, confirmDelete = false) {
+  function openTaskModal(task: Task | null, confirmDelete = false, kind: 'task' | 'reminder' = 'task') {
     taskModalTask = task;
     taskModalConfirmDelete = confirmDelete;
+    taskModalKind = kind;
     taskModalOpen = true;
   }
   function closeTaskModal() {
     taskModalOpen = false;
   }
   async function onTaskSaved() {
-    await loadTasks();
+    // El modal puede convertir tarea <-> recordatorio: recargar ambas listas
+    if (remindersLoaded) await Promise.all([loadTasks(), loadReminders()]);
+    else await loadTasks();
   }
 
   function triggerImageUpload(taskId: number) {
@@ -423,6 +579,7 @@
   async function removeTaskImage(taskId: number, imageId: number) {
     try {
       await api.deleteTaskImage(taskId, imageId);
+      evictBlob(taskId, imageId);
       await loadTasks();
     } catch {}
   }
@@ -434,15 +591,21 @@
     loadingReplies = new Set(loadingReplies);
     try {
       const fetched = await api.listTaskReplies(taskId);
-      for (const reply of taskReplies.get(taskId) ?? []) {
-        for (const image of reply.images ?? []) {
-          if (image.url?.startsWith('blob:')) URL.revokeObjectURL(image.url);
-        }
+      const validReplyKeys = new Set<string>();
+      for (const reply of fetched) for (const img of reply.images ?? []) validReplyKeys.add(blobCacheKey(taskId, img.id, reply.id));
+      for (const key of [...blobUrlCache.keys()]) {
+        if (key.startsWith(`${taskId}:reply:`) && !validReplyKeys.has(key)) evictBlobByKey(key);
       }
-      const replies = await Promise.all(fetched.map(async reply => ({
+      const fetchedWithImages = await Promise.all(fetched.map(async reply => ({
         ...reply,
         images: await addAuthorizedTaskImageUrls(taskId, reply.images ?? [], reply.id),
       })));
+      // No pisar un check optimista hecho mientras bajaban las imágenes.
+      const current = taskReplies.get(taskId) ?? [];
+      const replies = fetchedWithImages.map(r => {
+        const cur = current.find(x => x.id === r.id);
+        return cur && cur.done !== r.done ? { ...r, done: cur.done } : r;
+      });
       taskReplies.set(taskId, replies);
       taskReplies = new Map(taskReplies);
     } catch {} finally {
@@ -480,10 +643,40 @@
     const list = taskReplies.get(taskId) || [];
     const r = list.find(x=> x.id===replyId);
     if (!r) return;
-    try {
-      await api.updateTaskReply(taskId, replyId, { done: !r.done });
-      await loadReplies(taskId);
-    } catch {}
+    const t0 = performance.now();
+    const apply = (v: boolean) => {
+      const next = (taskReplies.get(taskId) || []).map(x => (x.id === replyId ? { ...x, done: v } : x));
+      taskReplies.set(taskId, next);
+      taskReplies = new Map(taskReplies);
+    };
+
+    // Desmarcar: inmediato, como hasta ahora.
+    if (r.done) {
+      apply(false);
+      try {
+        await enqueueAndRun({ kind: 'reply-done', taskId, replyId, done: false });
+      } catch {
+        apply(true);
+      }
+      return;
+    }
+
+    const key = `${taskId}:${replyId}`;
+    if (checkingReplyKeys.has(key)) return;
+    // Marcar: el envío arranca ya; el tachado se dibuja primero y el estado
+    // `done` (line-through estático) se aplica al terminar, sin pisar la animación.
+    let ackError: unknown = null;
+    const ack = enqueueAndRun({ kind: 'reply-done', taskId, replyId, done: true })
+      .catch(e => { ackError = e; });
+    if (!reducedMotion()) {
+      checkingReplyKeys = new Set(checkingReplyKeys).add(key);
+      await waitTracked(`reply:${key}`, 320);
+    }
+    await ack;
+    checkingReplyKeys = new Set([...checkingReplyKeys].filter(x => x !== key));
+    if (ackError) return; // nunca se aplicó `done`: la respuesta queda como estaba
+    apply(true);
+    perfMark('panel toggleReplyDone (ack)', t0);
   }
 
   // ── Modal de respuesta ──
@@ -522,7 +715,7 @@
     finally { uploadingReplyKey = null; target.value=''; }
   }
   async function removeReplyImage(taskId: number, replyId: number, imageId: number) {
-    try { await api.deleteTaskReplyImage(taskId, replyId, imageId); await loadReplies(taskId); } catch {}
+    try { await api.deleteTaskReplyImage(taskId, replyId, imageId); evictBlob(taskId, imageId, replyId); await loadReplies(taskId); } catch {}
   }
   async function openReplyImage(taskId: number, replyId: number, imageId: number, url?: string|null) {
     if (selectedImageUrl?.startsWith('blob:')) URL.revokeObjectURL(selectedImageUrl);
@@ -658,16 +851,27 @@
 
   async function restoreTaskFromTrash(id: number) {
     try {
+      const wasReminder = trashTasks.find(t => t.id === id)?.kind === 'reminder';
       await api.restoreTask(id);
       await loadTrash();
-      await loadTasks();
-      appStore.showToast('Tarea restaurada', 'success');
+      if (wasReminder && remindersLoaded) await loadReminders();
+      else await loadTasks();
+      appStore.showToast(wasReminder ? 'Recordatorio restaurado' : 'Tarea restaurada', 'success');
     } catch {}
   }
 
   function toggleTaskTrash() {
     showTaskTrash = !showTaskTrash;
+    if (showTaskTrash) showReminders = false;
     if (showTaskTrash) loadTrash();
+  }
+
+  function toggleReminders() {
+    showReminders = !showReminders;
+    if (showReminders) {
+      showTaskTrash = false;
+      if (!remindersLoaded) void loadReminders();
+    }
   }
 
   // ── Entregas pendientes ──
@@ -1541,6 +1745,7 @@
 
   function refrescarPanel() {
     if (planDirty) return;
+    if (appStore.currentTab !== 'panel-control') return;
     cacheStore.invalidate('mapa-base');
     loadDashboardPanel();
     loadRevision();
@@ -1554,16 +1759,20 @@
     try { taskAutoSort = localStorage.getItem('panel_tasks_auto_sort') === '1'; } catch {}
     loadTasks();
     loadNotes();
-    cacheStore.invalidate('mapa-base');
+    // Sin invalidar 'mapa-base' al montar: se reutiliza la caché compartida
+    // con el Mapa (TTL 60s); el refresco periódico ya la invalida.
     loadDashboardPanel();
     loadRevision();
     loadActivity();
     loadDismissed();
-    activityInterval = setInterval(loadActivity, 60000);
+    activityInterval = setInterval(() => {
+      if (appStore.currentTab === 'panel-control') void loadActivity();
+    }, 60000);
     panelInterval = setInterval(refrescarPanel, 60000);
     document.addEventListener('visibilitychange', onVisibilityPanel);
     const unsubscribeTasks = taskEvents.subscribe(() => {
       if (!showTaskTrash) void loadTasks();
+      if (remindersLoaded) void loadReminders();
     });
     return () => unsubscribeTasks();
   });
@@ -1575,6 +1784,9 @@
     for (const list of Object.values(replyPendingImages)) {
       for (const img of list) URL.revokeObjectURL(img.url);
     }
+    for (const key of [...blobUrlCache.keys()]) evictBlobByKey(key);
+    for (const t of checkTimers.values()) clearTimeout(t);
+    checkTimers.clear();
   });
 </script>
 
@@ -1585,7 +1797,7 @@
       <div class="card-header">
         <div class="card-title-row">
           <svg class="card-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg>
-          <span class="card-title">LISTA DE TAREAS</span>
+          <span class="card-title">{showReminders ? 'RECORDATORIOS' : 'LISTA DE TAREAS'}</span>
         </div>
         <div class="card-header-actions">
           <button class="task-sort-btn" class:active={taskAutoSort} onclick={() => setAutoSort(!taskAutoSort)} title={taskAutoSort ? 'Orden automático (recientes primero) — clic para orden manual' : 'Orden manual — clic para orden automático'} aria-label="Cambiar orden" aria-pressed={taskAutoSort}>
@@ -1595,14 +1807,22 @@
             <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2A10 10 0 0 0 2 12h6a4 4 0 0 1 4 4v6A10 10 0 0 0 12 2z" fill="#00b8e6"/><path d="M12 2A10 10 0 0 1 22 12h-6a4 4 0 0 0-4-4V2z" fill="#8b00b8"/><path d="M16 12a4 4 0 0 0-4 4v6a10 10 0 0 0 10-10h-6z" fill="#00b3a4"/><path d="M12 12a4 4 0 0 0-4 4H2a10 10 0 0 0 10 10v-6a4 4 0 0 1 0-8z" fill="#8fd400"/></svg>
             <span>FODA</span>
           </button>
-          <button class="task-sort-btn" onclick={() => openTaskModal(null)} title="Nueva tarea (con detalle)" aria-label="Nueva tarea con detalle">
+          <button class="task-sort-btn" onclick={() => openTaskModal(null, false, showReminders ? 'reminder' : 'task')} title={showReminders ? 'Nuevo recordatorio (con detalle)' : 'Nueva tarea (con detalle)'} aria-label={showReminders ? 'Nuevo recordatorio con detalle' : 'Nueva tarea con detalle'}>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </button>
+          <button class="task-sort-btn" class:active={showReminders} onclick={toggleReminders} title="Recordatorios (ocultos)" aria-label="Ver recordatorios" aria-pressed={showReminders}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></svg>
+            {#if remindersLoaded && reminders.length > 0}<span class="reminder-count">{reminders.length > 99 ? '99+' : reminders.length}</span>{/if}
           </button>
           <button class="card-trash-btn" onclick={toggleTaskTrash} aria-label="Papelera de tareas">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
           </button>
-          {#if !showTaskTrash}
+          {#if !showTaskTrash && !showReminders}
             <span class="card-badge">{#if pinnedCount}<span class="badge-pin">★ {pinnedCount}/3</span> · {/if}{taskDone}/{taskCount} · {taskPct}%</span>
+          {:else if showReminders}
+            <button class="card-back-btn" onclick={toggleReminders} aria-label="Volver a tareas">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+            </button>
           {:else}
             <button class="card-back-btn" onclick={toggleTaskTrash} aria-label="Volver">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
@@ -1621,6 +1841,9 @@
               <div class="task-item" class:done={task.done}>
                 <div class="task-content">
                   <span class="task-text">{task.text}</span>
+                  {#if task.kind === 'reminder'}
+                    <span class="task-assigned-by">Recordatorio</span>
+                  {/if}
                   {#if task.assigned_by}
                     <span class="task-assigned-by">{task.assigned_by}</span>
                   {/if}
@@ -1641,12 +1864,56 @@
             {/each}
           {/if}
         </div>
+      {:else if showReminders}
+        <div class="task-list">
+          {#if loadingReminders}
+            <div class="task-empty">Cargando...</div>
+          {:else if remindersError && reminders.length === 0}
+            <div class="task-empty">No se pudieron cargar los recordatorios <button type="button" class="task-retry-btn" onclick={() => loadReminders()}>Reintentar</button></div>
+          {:else if reminders.length === 0}
+            <div class="task-empty">Sin recordatorios</div>
+          {:else}
+            {#each reminderZone as reminder (reminder.id)}
+              <div class="task-item">
+                <div class="task-content">
+                  <span
+                    class="task-text"
+                    role="button"
+                    tabindex="0"
+                    title="Abrir recordatorio"
+                    onclick={() => openTaskModal(reminder)}
+                    onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTaskModal(reminder); } }}
+                  >{reminder.text}</span>
+                  {#if reminder.assigned_by}
+                    <span class="task-assigned-by">{reminder.assigned_by}</span>
+                  {/if}
+                  {#if reminder.created_at}
+                    <span class="task-assigned-by">{shortTime(reminder.created_at)}</span>
+                  {/if}
+                  {#if reminder.images?.length}
+                    <div class="task-thumbs">
+                      {#each reminder.images as img}
+                        <button class="task-thumb" onclick={() => openImagePreview(reminder.id, img.id, img.url)} aria-label="Ver imagen">
+                          <img src={img.url ?? api.getTaskImageViewUrl(reminder.id, img.id)} alt="" loading="lazy" draggable="false" />
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+                <button class="task-edit-btn" onclick={() => openTaskModal(reminder)} aria-label="Editar recordatorio" title="Editar recordatorio">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                </button>
+                <button class="task-remove" onclick={() => openTaskModal(reminder, true)} aria-label="Eliminar recordatorio">✕</button>
+              </div>
+            {/each}
+          {/if}
+        </div>
       {:else}
         {#snippet taskInner(task: Task)}
           {@const hasReplies = (task.reply_count ?? 0) > 0 || (taskReplies.get(task.id)?.length ?? 0) > 0}
           {@const rc = hasReplies ? (task.reply_count ?? taskReplies.get(task.id)?.length ?? 0) : 0}
-          <div class="task-item" class:done={task.done} class:pinned={(task as any).pinned}>
-            <button class="task-check" onclick={() => toggleTask(task.id)} aria-label="Marcar tarea">
+          <div class="task-item" class:done={task.done} class:checking={checkingIds.has(task.id)} class:pinned={(task as any).pinned}>
+            <button class="task-check" onclick={() => toggleTask(task.id)} aria-label="Marcar tarea" disabled={checkingIds.has(task.id)}>
               {#if task.done}
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="#22c55e" stroke="none"><circle cx="12" cy="12" r="10"/><polyline points="8 12 11 15 16 9" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
               {:else}
@@ -1670,7 +1937,7 @@
                 title="Abrir tarea"
                 onclick={() => openTaskModal(task)}
                 onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTaskModal(task); } }}
-              >{task.text}</span>
+              ><span class="strike-base">{task.text}</span><span class="strike-top" aria-hidden="true">{task.text}</span></span>
               {#if task.assigned_by}
                 <span class="task-assigned-by">{task.assigned_by}</span>
               {/if}
@@ -1716,8 +1983,8 @@
                 <div class="thread-loading">Cargando respuestas...</div>
               {:else}
                 {#each taskReplies.get(task.id) ?? [] as reply (reply.id)}
-                  <div class="thread-reply" class:done={reply.done}>
-                    <button class="thread-check" onclick={() => toggleReplyDone(task.id, reply.id)} aria-label="Marcar respuesta">
+                  <div class="thread-reply" class:done={reply.done} class:checking={checkingReplyKeys.has(`${task.id}:${reply.id}`)}>
+                    <button class="thread-check" onclick={() => toggleReplyDone(task.id, reply.id)} aria-label="Marcar respuesta" disabled={checkingReplyKeys.has(`${task.id}:${reply.id}`)}>
                       {#if reply.done}
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="#6366f1" stroke="none"><circle cx="12" cy="12" r="10"/><polyline points="8 12 11 15 16 9" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
                       {:else}
@@ -1732,7 +1999,7 @@
                         title="Abrir respuesta"
                         onclick={() => openReplyModal(task.id, reply)}
                         onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openReplyModal(task.id, reply); } }}
-                      >{reply.text}</span>
+                      ><span class="strike-base">{reply.text}</span><span class="strike-top" aria-hidden="true">{reply.text}</span></span>
                       <span class="thread-meta">{reply.assigned_by ?? ''}{reply.assigned_by ? ' · ' : ''}{reply.created_at ? shortTime(reply.created_at) : ''}</span>
                       {#if reply.images?.length}
                         <div class="task-thumbs">
@@ -1798,6 +2065,8 @@
               <div
                 class="task-card-wrap"
                 class:done={task.done}
+                class:checking={checkingIds.has(task.id)}
+                class:just-checked={justCheckedIds.has(task.id)}
                 class:pinned={(task as any).pinned}
                 data-id={task.id}
                 role="listitem"
@@ -1814,6 +2083,8 @@
               <div
                 class="task-card-wrap"
                 class:done={task.done}
+                class:checking={checkingIds.has(task.id)}
+                class:just-checked={justCheckedIds.has(task.id)}
                 class:pinned={(task as any).pinned}
                 data-id={task.id}
                 role="listitem"
@@ -1830,6 +2101,8 @@
               <div
                 class="task-card-wrap"
                 class:done={task.done}
+                class:checking={checkingIds.has(task.id)}
+                class:just-checked={justCheckedIds.has(task.id)}
                 class:pinned={(task as any).pinned}
                 data-id={task.id}
                 role="listitem"
@@ -1841,7 +2114,9 @@
               </div>
             {/each}
           </div>
-          {#if tasks.length === 0}
+          {#if tasksError}
+            <div class="task-empty">No se pudieron cargar las tareas <button type="button" class="task-retry-btn" onclick={() => loadTasks()}>Reintentar</button></div>
+          {:else if tasks.length === 0 && !loadingTasks}
             <div class="task-empty">Sin tareas pendientes</div>
           {/if}
         </div>
@@ -1853,7 +2128,7 @@
       </div>
     {/if}
     <div class="task-input-row">
-      <input class="task-input" type="text" placeholder="Nueva tarea..." bind:value={newTaskText}
+      <input class="task-input" type="text" placeholder={showReminders ? 'Nuevo recordatorio...' : 'Nueva tarea...'} bind:value={newTaskText}
         onkeydown={(e) => { if (e.key === 'Enter') addTask(); }} onpaste={handleTaskPaste} />
         <button class="task-add-btn" onclick={addTask} aria-label="Agregar tarea">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -2547,6 +2822,7 @@
   task={taskModalTask}
   pinnedCount={pinnedCount}
   initialConfirmDelete={taskModalConfirmDelete}
+  initialKind={taskModalKind}
   onclose={closeTaskModal}
   onsaved={onTaskSaved}
 />
@@ -2704,6 +2980,7 @@
   .task-sort-btn { flex-shrink:0; background:none; border:none; color:var(--text-muted, #9ca3af); padding:.143rem; border-radius:.214rem; display:flex; align-items:center; justify-content:center; cursor:pointer; transition:color .12s, background .12s; }
   .task-sort-btn:hover { color:var(--text-primary, #374151); background:var(--bg-hover, #f3f4f6); }
   .task-sort-btn.active { color: #4f46e5; background: rgba(79,70,229,.1); }
+  .reminder-count { margin-left: .214rem; font-size: .643rem; font-weight: 700; letter-spacing: .02em; line-height: 1; }
   .foda-btn { flex-shrink:0; background:none; border:1px solid var(--border-light, #e5e7eb); color:var(--text-secondary, #4b5563); padding:.143rem .429rem; border-radius:1rem; display:flex; align-items:center; justify-content:center; gap:.25rem; cursor:pointer; font-size:.643rem; font-weight:700; letter-spacing:.03em; transition:color .12s, background .12s, border-color .12s; }
   .foda-btn:hover { color:#8b00b8; background:rgba(139,0,184,0.07); border-color:rgba(139,0,184,0.35); }
   .task-restore-btn {
@@ -2749,6 +3026,17 @@
   .task-card-wrap:last-child { margin-bottom: 0.25rem; }
   .task-card-wrap.pinned { border-left: 2px solid rgba(245,158,11,.6); background: rgba(245,158,11,.04); }
   .task-card-wrap.done { opacity: .75; }
+  /* Flash verde suave al aterrizar en la zona de hechas tras el check */
+  .task-card-wrap.just-checked { animation: task-just-checked .65s ease-out; }
+  @keyframes task-just-checked {
+    0% { background: rgba(34,197,94,.16); border-color: rgba(34,197,94,.55); }
+    100% { background: transparent; border-color: var(--border-light, #eef2f7); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .task-card-wrap.just-checked { animation: none; }
+    .strike-top { transition: none !important; }
+    .task-item.checking .task-check svg, .thread-reply.checking .thread-check svg { animation: none !important; }
+  }
   /* SortableJS: placeholder en la lista + card elegida + clon en movimiento */
   .task-sortable-ghost { opacity: .35; border-style: dashed; border-color: #93c5fd; background: rgba(59,130,246,.06); }
   .task-sortable-chosen { border-color: #6366f1; box-shadow: 0 12px 28px rgba(16,24,40,.18); }
@@ -2792,6 +3080,28 @@
   .task-card-wrap .task-thread { margin: 0.1rem 0 0.3rem 1.2rem; }
   .task-item:last-child { border-bottom: none; }
   .task-item.done .task-text { text-decoration: line-through; color: var(--text-muted, #9ca3af); }
+  /* Tachado progresivo multilínea: copia superior idéntica con line-through,
+     revelada de izquierda a derecha vía clip-path mientras la tarea está en
+     estado `checking` (antes del commit a la zona de hechas). Al terminar,
+     queda el line-through estático de `.done` sobre la copia base. */
+  .task-text { position: relative; align-self: flex-start; max-width: 100%; }
+  .strike-base { display: block; transition: color .35s ease-out; }
+  .strike-top {
+    position: absolute; inset: 0; pointer-events: none;
+    color: var(--text-muted, #9ca3af); text-decoration: line-through;
+    clip-path: inset(0 100% 0 0); transition: clip-path .4s linear;
+  }
+  .task-item.checking .strike-top,
+  .thread-reply.checking .strike-top { clip-path: inset(0 0 0 0); }
+  .task-item.checking .strike-base,
+  .thread-reply.checking .strike-base { color: var(--text-muted, #9ca3af); }
+  .task-item.done .strike-base { text-decoration: line-through; }
+  .task-item.checking .task-check svg { animation: task-check-pop .35s ease-out; }
+  @keyframes task-check-pop {
+    0% { transform: scale(1); }
+    40% { transform: scale(1.3); }
+    100% { transform: scale(1); }
+  }
   .task-check {
     flex-shrink: 0;
     align-self: flex-start;
@@ -2961,6 +3271,19 @@
     font-size: 0.857rem;
     padding: 2rem 0;
   }
+  .task-retry-btn {
+    margin-left: .429rem;
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--accent, #4f46e5);
+    font: inherit;
+    font-size: .75rem;
+    font-weight: 600;
+    padding: .214rem .643rem;
+    cursor: pointer;
+  }
+  .task-retry-btn:hover { background: var(--bg-hover); }
   .task-input-row {
     display: flex;
     gap: 0.429rem;
@@ -3019,6 +3342,10 @@
   .thread-reply { display:flex; align-items:center; gap:.4rem; padding:.3rem .45rem; background:var(--bg-subtle); border:1px solid var(--border-light); border-radius:.4rem; }
   .thread-reply.done { opacity:.62; }
   .thread-reply.done .thread-text { text-decoration:line-through; color:var(--text-muted,#9ca3af); }
+  /* Tachado progresivo en respuestas (misma técnica clip-path que en tareas) */
+  .thread-text { position: relative; align-self: flex-start; max-width: 100%; }
+  .thread-reply.done .strike-base { text-decoration: line-through; }
+  .thread-reply.checking .thread-check svg { animation: task-check-pop .35s ease-out; }
   .thread-check { flex-shrink:0; background:none; border:none; cursor:pointer; padding:0; display:flex; align-items:center; }
   .thread-body { flex:1; min-width:0; display:flex; flex-direction:column; gap:.15rem; }
   .thread-text { font-size:.82rem; color:var(--text-primary,#111827); word-break:break-word; white-space:pre-wrap; overflow-wrap:anywhere; cursor:pointer; border-radius:.214rem; }

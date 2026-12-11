@@ -9,6 +9,7 @@
     text: string;
     done: boolean;
     pinned: boolean;
+    kind?: 'task' | 'reminder';
     created_at?: string | null;
     assigned_by?: string | null;
     images?: TaskImageRef[];
@@ -19,6 +20,7 @@
     task,
     pinnedCount,
     initialConfirmDelete = false,
+    initialKind = 'task',
     onclose,
     onsaved,
   }: {
@@ -26,6 +28,7 @@
     task: TaskLike | null;
     pinnedCount: number;
     initialConfirmDelete?: boolean;
+    initialKind?: 'task' | 'reminder';
     onclose: () => void;
     onsaved: () => void | Promise<void>;
   } = $props();
@@ -34,6 +37,7 @@
 
   let text = $state('');
   let pinned = $state(false);
+  let kind = $state<'task' | 'reminder'>('task');
   let images = $state<TaskImageRef[]>([]);
   let pending = $state<File | null>(null);
   let pendingUrl = $state<string | null>(null);
@@ -46,11 +50,12 @@
 
   const busy = $derived(saving || deleting);
   const isEdit = $derived(task !== null);
+  const isReminder = $derived(kind === 'reminder');
   const canPin = $derived(!!pinned || pinnedCount < MAX_PINNED);
   const dirty = $derived(
     isEdit
-      ? text !== (task?.text ?? '') || pinned !== !!task?.pinned || pending !== null
-      : text.trim().length > 0 || pinned || pending !== null
+      ? text !== (task?.text ?? '') || pinned !== !!task?.pinned || kind !== (task?.kind ?? 'task') || pending !== null
+      : text.trim().length > 0 || pinned || kind !== initialKind || pending !== null
   );
 
   function clearPending() {
@@ -69,7 +74,8 @@
     initializedFor = key;
 
     text = task?.text ?? '';
-    pinned = !!task?.pinned;
+    kind = task?.kind ?? initialKind;
+    pinned = kind === 'reminder' ? false : !!task?.pinned;
     images = task?.images ? [...task.images] : [];
     confirmingDelete = initialConfirmDelete && !!task;
     error = '';
@@ -146,7 +152,7 @@
     if (busy) return;
     const clean = text.trim();
     if (!clean && !pending) {
-      error = 'Escribe la tarea o adjunta una imagen.';
+      error = 'Escribe el texto o adjunta una imagen.';
       return;
     }
 
@@ -157,17 +163,26 @@
         const created = await api.createTask({
           text: clean || '(imagen)',
           assigned_by: appStore.user?.user_name || undefined,
-          pinned,
+          pinned: isReminder ? false : pinned,
+          kind,
         });
         if (pending) await api.uploadTaskImage(created.id, new Uint8Array(await pending.arrayBuffer()), pending.name);
-        appStore.showToast('Tarea creada', 'success');
+        appStore.showToast(isReminder ? 'Recordatorio creado' : 'Tarea creada', 'success');
       } else {
-        const changes: { text?: string; pinned?: boolean } = {};
+        const changes: { text?: string; pinned?: boolean; kind?: 'task' | 'reminder' } = {};
         if (clean !== task.text) changes.text = clean;
-        if (pinned !== !!task.pinned) changes.pinned = pinned;
+        if (kind !== (task.kind ?? 'task')) changes.kind = kind;
+        if (isReminder) {
+          if (task.pinned) changes.pinned = false;
+        } else if (pinned !== !!task.pinned) changes.pinned = pinned;
         if (Object.keys(changes).length > 0) await api.updateTask(task.id, changes);
         if (pending) await api.uploadTaskImage(task.id, new Uint8Array(await pending.arrayBuffer()), pending.name);
-        appStore.showToast('Tarea actualizada', 'success');
+        appStore.showToast(
+          changes.kind === 'reminder' ? 'Pasado a recordatorio'
+          : changes.kind === 'task' ? 'Pasado a tarea'
+          : isReminder ? 'Recordatorio actualizado' : 'Tarea actualizada',
+          'success',
+        );
       }
       await onsaved();
       onclose();
@@ -198,7 +213,7 @@
     error = '';
     try {
       await api.deleteTask(task.id);
-      appStore.showToast('Tarea eliminada', 'success');
+      appStore.showToast(isReminder ? 'Recordatorio eliminado' : 'Tarea eliminada', 'success');
       await onsaved();
       onclose();
     } catch (e: unknown) {
@@ -225,12 +240,18 @@
     pinned = !pinned;
     error = '';
   }
+
+  function toggleKind() {
+    kind = kind === 'reminder' ? 'task' : 'reminder';
+    if (kind === 'reminder') pinned = false;
+    error = '';
+  }
 </script>
 
 <Modal
   {open}
-  title={isEdit ? 'Editar tarea' : 'Nueva tarea'}
-  subtitle={isEdit && task ? formatMeta(task) : 'Se agrega al final de la lista'}
+  title={isEdit ? (isReminder ? 'Editar recordatorio' : 'Editar tarea') : (isReminder ? 'Nuevo recordatorio' : 'Nueva tarea')}
+  subtitle={isEdit && task ? formatMeta(task) : isReminder ? 'Queda oculto en Recordatorios, en el panel' : 'Se agrega al final de la lista'}
   size="md"
   {busy}
   closeOnBackdrop={!dirty}
@@ -242,7 +263,7 @@
       <textarea
         class="task-textarea"
         rows="4"
-        placeholder="¿Qué hay que hacer?"
+        placeholder={isReminder ? '¿Qué querés recordar?' : '¿Qué hay que hacer?'}
         bind:value={text}
         data-autofocus
         disabled={busy}
@@ -254,6 +275,7 @@
     </label>
 
     <div class="task-tools">
+      {#if !isReminder}
       <button
         type="button"
         class="tool-chip"
@@ -267,6 +289,23 @@
           <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
         </svg>
         {pinned ? 'Fijada' : 'Fijar'}
+      </button>
+      {/if}
+
+      <button
+        type="button"
+        class="tool-chip"
+        class:active={isReminder}
+        aria-pressed={isReminder}
+        title={isReminder ? 'Volver a tarea' : 'Pasar a recordatorio (oculto en el panel)'}
+        onclick={toggleKind}
+        disabled={busy}
+      >
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+          <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+        </svg>
+        {isReminder ? 'Recordatorio' : 'Pasar a recordatorio'}
       </button>
 
       <button type="button" class="tool-chip" onclick={() => fileInput?.click()} disabled={busy}>
@@ -317,7 +356,7 @@
 
   {#snippet footer()}
     {#if confirmingDelete}
-      <span class="confirm-text">¿Eliminar esta tarea?</span>
+      <span class="confirm-text">¿Eliminar {isReminder ? 'este recordatorio' : 'esta tarea'}?</span>
       <span class="footer-spacer"></span>
       <button class="btn btn-secondary btn-sm" type="button" onclick={() => (confirmingDelete = false)} disabled={busy}>
         Cancelar

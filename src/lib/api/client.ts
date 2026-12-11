@@ -768,20 +768,20 @@ export const api = {
     request<{ status: string }>('DELETE', `/expenses/${id}`),
 
   // ---- Tasks ----
-  listTasks: () =>
-    handleResponse(request<{ id: number; text: string; done: boolean; position: number; pinned: boolean; created_at: string | null; assigned_by: string | null; images: TaskImageRef[]; reply_count?: number }[]>('GET', '/tasks', undefined, 10), [] as any[]),
+  listTasks: (kind: 'task' | 'reminder' = 'task') =>
+    handleResponse(request<{ id: number; text: string; done: boolean; position: number; pinned: boolean; kind?: 'task' | 'reminder'; created_at: string | null; assigned_by: string | null; images: TaskImageRef[]; reply_count?: number }[]>('GET', `/tasks?kind=${kind}`, undefined, 10), [] as any[]),
 
-  createTask: (data: { text: string; assigned_by?: string; pinned?: boolean }) =>
-    request<{ id: number; text: string; done: boolean; position: number; pinned: boolean; created_at: string | null; assigned_by: string | null; images: TaskImageRef[] }>('POST', '/tasks', data),
+  createTask: (data: { text: string; assigned_by?: string; pinned?: boolean; kind?: 'task' | 'reminder' }) =>
+    request<{ id: number; text: string; done: boolean; position: number; pinned: boolean; kind?: 'task' | 'reminder'; created_at: string | null; assigned_by: string | null; images: TaskImageRef[] }>('POST', '/tasks', data),
 
-  updateTask: (id: number, data: { text?: string; done?: boolean; position?: number; pinned?: boolean }) =>
-    request<{ id: number; text: string; done: boolean; position: number; pinned: boolean; created_at: string | null; assigned_by: string | null; images: TaskImageRef[] }>('PUT', `/tasks/${id}`, data),
+  updateTask: (id: number, data: { text?: string; done?: boolean; position?: number; pinned?: boolean; kind?: 'task' | 'reminder' }) =>
+    request<{ id: number; text: string; done: boolean; position: number; pinned: boolean; kind?: 'task' | 'reminder'; created_at: string | null; assigned_by: string | null; images: TaskImageRef[] }>('PUT', `/tasks/${id}`, data),
 
   deleteTask: (id: number) =>
     request<{ status: string }>('DELETE', `/tasks/${id}`),
 
  listTaskTrash: () =>
-    handleResponse(request<{ id: number; text: string; done: boolean; position: number; pinned: boolean; created_at: string | null; deleted_at: string | null; assigned_by: string | null; images: TaskImageRef[] }[]>('GET', '/tasks/trash'), [] as any[]),
+    handleResponse(request<{ id: number; text: string; done: boolean; position: number; pinned: boolean; kind?: 'task' | 'reminder'; created_at: string | null; deleted_at: string | null; assigned_by: string | null; images: TaskImageRef[] }[]>('GET', '/tasks/trash'), [] as any[]),
 
   restoreTask: (id: number) =>
     request<{ status: string }>('POST', '/tasks/' + id + '/restore'),

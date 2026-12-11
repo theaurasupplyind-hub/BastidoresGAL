@@ -64,6 +64,15 @@
   let mostrarRecomendados = $state(mapaStore.mostrarRecomendados);
   let clientesRecomendables = $state<any[]>([]);
   let recomendacionListo = $state(false);
+  // Clave canónica de las recomendaciones tal como están en el servidor
+  // (null = todavía no sabemos). Si lo calculado coincide, no se re-guarda.
+  let lastRecKey: string | null = null;
+  function recKey(items: RecomendacionCliente[]): string {
+    return [...items]
+      .sort((a, b) => a.cliente_id - b.cliente_id)
+      .map(i => `${i.grupo_id}|${i.cliente_id}|${i.distancia_km}|${i.cerca_de_cliente_id ?? ''}`)
+      .join(';');
+  }
   let recomendacionTimer: ReturnType<typeof setTimeout> | undefined;
 
   const CONSOLA_COLORS = ['#ef4444', '#8b5cf6', '#0ea5e9', '#f59e0b', '#10b981', '#ec4899'];
@@ -289,6 +298,13 @@
   $effect(() => { mapaStore.planViajeId = planViajeId; });
   $effect(() => { mapaStore.geoAlertReadOculto = geoAlertReadOculto; });
   $effect(() => { mapaStore.geoAlertReadColapsado = geoAlertReadColapsado; });
+
+  // Keep-alive en Dashboard: al volver a ser visible, Leaflet necesita
+  // recalcular el tamaño (mientras estaba display:none era 0x0).
+  $effect(() => {
+    if (appStore.currentTab !== 'mapa') return;
+    requestAnimationFrame(() => { try { map?.invalidateSize(); } catch {} });
+  });
 
   $effect(() => { mapaStore.recomendaciones = recomendaciones; });
   $effect(() => { mapaStore.recomendando = recomendando; });
@@ -602,14 +618,17 @@
       }
     });
 
-    await cargarDashboard();
+    // Dashboard, origen y config son independientes: en paralelo.
+    // cargarPlan necesita las facturas del día (dashboard) y asegurarPlan
+    // necesita los grupos del plan, así que esos dos siguen en serie.
+    await Promise.all([cargarDashboard(), cargarOrigen(), cargarConfig()]);
     await cargarPlan();
-    await cargarOrigen();
-    await cargarConfig();
     await asegurarPlan();
-    await cargarRecomendaciones();
-    recomendacionListo = true;
-    generarRecomendaciones();
+    // Recomendaciones en diferido: no bloquean que el mapa ya sea usable.
+    void cargarRecomendaciones().then(() => {
+      recomendacionListo = true;
+      void generarRecomendaciones();
+    });
   }
 
   function invalidarMapaBase() {
@@ -1760,7 +1779,10 @@
         .map(c => ({ c, coords: resolverCoordsCliente(c) as { lat: number; lng: number } }));
 
       if (candidatos.length === 0 || grupos.size === 0) {
-        await api.saveRecomendaciones('plan_permanente', []);
+        if (lastRecKey !== recKey([])) {
+          await api.saveRecomendaciones('plan_permanente', []);
+          lastRecKey = recKey([]);
+        }
         recomendaciones = [];
         renderizarMarcadores();
         return;
@@ -1803,7 +1825,10 @@
       }
       items.sort((a, b) => a.distancia_km - b.distancia_km);
 
-      await api.saveRecomendaciones('plan_permanente', items);
+      if (lastRecKey !== recKey(items)) {
+        await api.saveRecomendaciones('plan_permanente', items);
+        lastRecKey = recKey(items);
+      }
       recomendaciones = items;
       renderizarMarcadores();
     } catch {
@@ -1816,6 +1841,7 @@
   async function cargarRecomendaciones() {
     try {
       const items = await api.getRecomendaciones('plan_permanente');
+      lastRecKey = recKey(items);
       recomendaciones = items;
       renderizarMarcadores();
     } catch {}
