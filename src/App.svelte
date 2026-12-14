@@ -21,8 +21,10 @@
   import Lupa from '$lib/components/Lupa.svelte';
   import AssistantDrawer from '$lib/components/AssistantDrawer.svelte';
   import { assistant } from '$lib/assistant/store.svelte';
+  import { installModalMorph } from '$lib/motion/modalMorph';
 
   let view = $state<'login' | 'splash' | 'dashboard'>('login');
+  let stopModalMorph: (() => void) | null = null;
 
   function onGlobalKeydown(event: KeyboardEvent) {
     if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
@@ -35,6 +37,7 @@
   }
 
   onMount(async () => {
+    stopModalMorph = installModalMorph();
     window.addEventListener('keydown', onGlobalKeydown);
     const saved = localStorage.getItem('theme-dark');
     document.documentElement.setAttribute('data-theme', saved === 'true' ? 'dark' : 'light');
@@ -61,6 +64,7 @@
 
   onDestroy(() => {
     window.removeEventListener('keydown', onGlobalKeydown);
+    stopModalMorph?.();
   });
 
   // Precarga al iniciar: UNA llamada para cada lista compartida, que todas las

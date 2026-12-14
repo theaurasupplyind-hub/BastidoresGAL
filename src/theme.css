@@ -8,6 +8,24 @@
 :root {
   color-scheme: light;
 
+  /* Motion: spec “sobria y rápida” elegida en el lab. */
+  --motion-fast: 120ms;
+  --motion-base: 160ms;
+  --motion-slow: 260ms;
+  --ease-out: cubic-bezier(.4, 0, .2, 1);
+  --ease-in: cubic-bezier(.4, 0, 1, 1);
+  --press-scale: 0.96;
+  --modal-lift: 0.36rem;
+  --modal-scale: 0.984;
+  --overlay-dur: 140ms;
+  --exit-dur: 120ms;
+  --morph-dur: 500ms;
+  --morph-blur: 9px;
+  --morph-backdrop: 260ms;
+  --morph-ease: cubic-bezier(.2, .85, .2, 1);
+  --kanban-flip: 620ms;
+  --kanban-tilt: 6deg;
+
   /* Superficies auxiliares */
   --bg-subtle: #f0f2f5;
   --bg-inset: #f8f9fb;

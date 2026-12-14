@@ -1,0 +1,260 @@
+/* ─────────────────────────────────────────────────────────────
+   Tokens del Motion Lab.
+   Espejo reducido de src/app.css + src/theme.css: mismos colores,
+   mismas escalas y las variables de motion a validar.
+   Esto NO es la app. Nada de este archivo se empaqueta en el .exe.
+   ───────────────────────────────────────────────────────────── */
+
+:root {
+  color-scheme: light;
+
+  --font: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, monospace;
+
+  --bg-page: #e8ecf1;
+  --bg-card: #ffffff;
+  --bg-hover: #f0f2f5;
+  --bg-subtle: #f0f2f5;
+  --bg-inset: #f8f9fb;
+  --border: #d0d3d9;
+  --border-light: #e6e8ec;
+  --text-primary: #1a1d23;
+  --text-secondary: #4b5563;
+  --text-muted: #9ca3af;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --danger: #dc2626;
+  --success: #16a34a;
+  --warning: #d97706;
+  --overlay: rgba(0, 0, 0, 0.45);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.1);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.12);
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  /* Motion: valores por defecto de la spec "sobria y rápida". */
+  --motion-fast: 120ms;
+  --motion-base: 160ms;
+  --motion-slow: 260ms;
+  --ease-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --press-scale: 0.96;
+  --modal-lift: 0.36rem;
+  --modal-scale: 0.984;
+  --overlay-dur: 140ms;
+  --exit-dur: 120ms;
+  --morph-dur: 500ms;
+  --morph-backdrop: 260ms;
+  --lab-scale: 1;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-page: #0f1117;
+  --bg-card: #1a1d27;
+  --bg-hover: #252830;
+  --bg-subtle: #23262f;
+  --bg-inset: #14161d;
+  --border: #2e3140;
+  --border-light: #383b4a;
+  --text-primary: #e4e6eb;
+  --text-secondary: #9ca3b0;
+  --text-muted: #6b7280;
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --danger: #ef4444;
+  --success: #22c55e;
+  --warning: #f59e0b;
+  --overlay: rgba(0, 0, 0, 0.6);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  font-size: clamp(12px, calc(4px + 0.73vw), 18px);
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg-page);
+  color: var(--text-primary);
+  font-family: var(--font);
+  font-size: 1rem;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+code,
+kbd {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+kbd {
+  padding: 0.05rem 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background: var(--bg-inset);
+}
+
+/* ─── Botones (los usan todas las escenas) ─── */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.57rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.43rem;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.93rem;
+  font-weight: 500;
+  cursor: pointer;
+  /* Ojo: acotado a propiedades concretas; nunca `all`. */
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    color 0.15s,
+    box-shadow 0.15s,
+    filter 0.15s,
+    transform 90ms var(--ease-out);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.btn:not(:disabled):active {
+  transform: scale(var(--press-scale));
+}
+
+.btn.primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: #fff;
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn.danger {
+  border-color: transparent;
+  background: var(--danger);
+  color: #fff;
+}
+
+.btn.success {
+  border-color: transparent;
+  background: var(--success);
+  color: #fff;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.btn.toggle.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-card));
+  color: var(--accent);
+}
+
+/* ─── Formularios ─── */
+input:not([type='checkbox']):not([type='range']),
+select,
+textarea {
+  width: 100%;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.43rem;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.95rem;
+  outline: none;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+textarea {
+  resize: vertical;
+}
+
+input[type='range'] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+input[type='checkbox'] {
+  accent-color: var(--accent);
+}
+
+/* ─── Simulación de "reducir movimiento" ─── */
+html[data-reduce] .lab-overlay,
+html[data-reduce] .lab-card,
+html[data-reduce] .shared-lightbox,
+html[data-reduce] .shared-full {
+  animation-duration: 1ms !important;
+}
+
+/* ─── View Transitions (Fase 2) ───
+   Las animaciones de los pseudo-elementos viven en el árbol del root,
+   por eso los tokens se leen desde documentElement. */
+::view-transition-group(*) {
+  animation-duration: calc(var(--motion-slow) * var(--lab-scale));
+  animation-timing-function: var(--ease-out);
+}
+
+::view-transition-old(root) {
+  animation: none;
+}
+
+::view-transition-new(root) {
+  animation-name: lab-vt-fade;
+  animation-duration: calc(180ms * var(--lab-scale));
+  animation-timing-function: var(--ease-out);
+}
+
+@keyframes lab-vt-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}

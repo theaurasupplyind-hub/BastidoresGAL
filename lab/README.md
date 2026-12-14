@@ -1,0 +1,103 @@
+# GAL Motion Lab
+
+Sandbox aislado para definir el movimiento de la app antes de tocar componentes reales.
+
+- **No entra al build** de Tauri: Vite compila solo el `index.html` de la raíz.
+- **No entra a `npm run check`**: `tsconfig.app.json` solo incluye `src/**/*`.
+- Reutiliza los `node_modules` del proyecto (no hace falta otro `npm install`).
+
+## Correr
+
+```bash
+npm run lab
+```
+
+Abre `http://localhost:5176`.
+
+## Escenas
+
+| Escena | Qué prueba |
+| --- | --- |
+| **Modales** | Entrada/salida del modal canónico, 3 tamaños, cierre por ✕ / backdrop / Esc, autoplay para juzgar el ritmo. Es el prototipo de `src/lib/components/Modal.svelte`. |
+| **Morph** | Copia del modal de stepbro tasks: el modal vuela desde el botón con scale, blur, opacidad y radio; al cerrar vuelve al origen o colapsa en una píldora. Usa el mismo contenido de “Nueva factura”. Defaults de la v2: 500 ms, blur 9 px, backdrop 260 ms. |
+| **Kanban** | Board de 3 columnas: levantar una carta (clon flotante con tilt + lift + sombra), hueco en el origen, slot en el destino y FLIP de 620 ms al soltar. Incluye “Mover una (demo)” y “Reiniciar”. |
+| **Tacto** | `:active` con `scale()`, hover, foco de inputs, filas y segmented control. |
+| **Shared element** | Miniatura → lightbox con View Transitions, con toggle para comparar contra el fade actual. Es el prototipo de la Fase 2. |
+
+## Panel de tuning
+
+Escribe variables CSS sobre `documentElement` en vivo:
+
+- `--motion-base` (entrada), `--exit-dur` (salida), `--overlay-dur` (fade del fondo).
+- `--modal-lift`, `--modal-scale`, `--ease-out`.
+- `--press-scale`.
+- `--morph-dur`, `--morph-backdrop` (morph de stepbro).
+- `--kanban-tilt` (drag del board).
+- Cámara lenta 4× (`--lab-scale`) y reducción de movimiento simulada.
+
+El botón **Copiar CSS de la spec** devuelve el bloque con los valores actuales.
+
+## Spec elegida (v2)
+
+Personalidad: **sobria y rápida**.
+
+```
+entrada        160 ms   cubic-bezier(.4, 0, .2, 1)   // standard
+salida         120 ms   ease-in
+overlay        140 ms
+lift           0.36 rem
+scale inicial  0.984
+press          0.96 en 90 ms
+morph          500 ms   blur 9px   backdrop 260 ms
+kanban FLIP    620 ms   tilt 6°    scale(1 + lift*.03)
+```
+
+Salir más rápido que entrar es intencional: da sensación de respuesta. El morph de stepbro se
+acortó de ~900 ms a 500 ms y el blur de 16–32 px a 9 px para una app de gestión.
+
+## Referencia stepbro tasks (medida en vivo)
+
+La app usa Vue 3 + Material Web + GSAP (`Flip`, `CustomEase`, `ScrollTrigger`).
+
+| Pieza | Valor observado |
+| --- | --- |
+| Ease base | `flowSoft` = `cubic-bezier(.25, .1, .25, 1)` |
+| Entrada por defecto | `0.5 s`, stagger `0.05 s`, `y: 20px`, `blur: 16px`, `scale: .9` |
+| Presets | fast `.5/.25`, normal `.7/.35`, slow `1.05/.5`, slower `1.6/.75` |
+| Nav | fondo `.25 s`; radio `.3 s cubic-bezier(.38,.49,0,2)`; transform `.5 s cubic-bezier(.38,.49,0,1.2)` |
+| Modal | morph ~`0.9 s`; backdrop `.5 s` con `linear()`; cierre a píldora con radio `400px`, blur `32px` |
+| Kanban | FLIP `.62 s` con ease `layoutReflow`; drag con `rotate(tilt)` y `scale(1 + lift*0.03)` |
+| Shared elements | `data-shared-item`, ghost clones fijos, `Flip.getState` + `Flip.from` con `scale: true/false` |
+
+El **Morph** del lab reproduce el vuelo desde el origen con WAAPI (sin GSAP): mide el rect del
+origen y del modal, anima `translate + scale(sx, sy) + blur + radius`, y al cerrar invierte el
+camino. El backdrop usa el `linear()` muestreado de la app.
+
+El **Kanban** reproduce el drag con pointer events (sin SortableJS): clon flotante, tilt según el
+desplazamiento, lift progresivo, placeholder en el origen, slot en el destino y FLIP de las cartas
+al soltar.
+
+## Cómo se promueve a la app
+
+1. Tokens → `src/theme.css`.
+2. Lógica de `ModalLab.svelte` (visible + closing + keyframes) → `src/lib/components/Modal.svelte`, manteniendo la API actual (`open`, `title`, `size`, `onclose`, `children`, `footer`).
+3. `shared.ts` → `src/lib/motion/shared.ts`.
+4. Los modales con `.overlay` propio y los montados desde el padre necesitan normalización aparte.
+
+## Limitaciones / gotchas
+
+- **Un solo motor**: Tauri en Windows usa WebView2 (Chromium). Acá se verificó runtime **158**, así que `document.startViewTransition` está disponible. El lab igual hace feature-detect.
+- **Una View Transition a la vez**: el helper usa un flag `busy`; si ya hay una corriendo, actualiza sin animar.
+- **`view-transition-name` es único por snapshot**: el origen sigue en el DOM detrás del modal, así que el helper le libera el nombre dentro del callback, después de la foto vieja.
+- **No hay animación de salida en el modo "sin VT"**: es el comportamiento actual de la app, útil para comparar.
+- **El modal real no se monta condicionalmente desde el padre**: para animar la salida el componente tiene que seguir montado y recibir `open=false`.
+- Respetar `prefers-reduced-motion` con la opción de simulación del panel.
+
+## Estado
+
+- [x] Modales
+- [x] Morph desde el origen (stepbro)
+- [x] Kanban drag + FLIP (stepbro)
+- [x] Tacto
+- [x] Shared element (prototipo)
+- [ ] Toast / tabs / nav
