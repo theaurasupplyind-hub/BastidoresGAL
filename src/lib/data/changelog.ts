@@ -1,4 +1,9 @@
 export const CHANGELOG: Record<string, string> = {
+  '2.6.7': `Panel: el visor de imágenes de tareas ya carga siempre — al cerrar o cambiar de imagen ya no se liberan las URLs cacheadas que usan las miniaturas, así que la segunda apertura y siguientes se ven igual que la primera.
+Estadísticas · Ciclo de compra: los clientes con una sola compra quedan en "Única compra" sin ciclo; el ciclo típico se calcula recién desde la segunda compra (los de única compra ya no se mezclan en por vencer/vencidos con el ciclo global).
+Estadísticas · Ciclo de compra: detección de posibles clientes duplicados por mismo teléfono o nombre parecido; botón ❓ en cada cliente que abre la factura en vista estática de solo lectura junto a los candidatos, con buscador para encontrar otro cliente, opción de fusionar conservando el nombre elegido o marcar "No es duplicado"; filtros "Números iguales" y "Nombres parecidos".
+Kanban: arrastre de tarjetas con pointer events y copia flotante (tilt, pila y columna destino resaltada), FLIP al soltar, selección múltiple y "En espera" colapsable.
+Rendimiento: animaciones de modales más livianas (sin blur animado) y sin clonar modales pesados con canvas o listas grandes.`,
   '2.6.6': `PDF de presupuestos: con más de 10 ítems las filas se reparten en mitades de 6 en vez de 7 — el Saldo ya no queda tapado por la línea de corte cuando la factura tiene muchos ítems.`,
   '2.6.5': `Estadísticas: nueva pestaña Demanda — pronóstico Holt-Winters (elegido por backtest) de pedidos y unidades por semana para las próximas 12 semanas, con banda de confianza, unidades por tipo de pedido y top 10 de productos que más se van a mover, con explicación metodológica (botón ⓘ).
 Estadísticas: nueva pestaña Ciclo de compra — ciclo típico de cada cliente (mediana de sus intervalos entre compras), estado al día / por vencer / vencido según días desde la última compra, segmentos de clientes, evolución del intervalo típico y buscador con filtro por estado.

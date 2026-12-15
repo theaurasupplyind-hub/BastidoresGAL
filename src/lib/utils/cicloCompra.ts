@@ -26,7 +26,7 @@ export interface CicloCliente {
   diasDesdeUltima: number;
   gapsPropios: number; // intervalos propios usados para el típico
   tipico: number | null; // días (mediana propia o global)
-  tipicoFuente: 'propio' | 'global' | 'sin-ciclo';
+  tipicoFuente: 'propio' | 'sin-ciclo';
   ratio: number | null; // diasDesdeUltima / tipico
   proximaEsperada: number | null; // ms
   estado: CicloEstado;
@@ -204,21 +204,17 @@ export function construirCiclo(facturas: Factura[], periodo: CicloPeriodo = '12m
 
     // Típico propio: intervalos que cerraron en el período; si el cliente no
     // compró en el período, sus últimos intervalos (es el vencido a reactivar).
+    // Con una sola compra no hay intervalo: el cliente queda en "única compra"
+    // (sin ciclo) hasta que cierre su segundo intervalo.
     const propios = activoPeriodo ? calc.gapsRecientes : calc.gapsTodos.slice(-6);
-    let tipico: number | null = null;
-    let fuente: CicloCliente['tipicoFuente'] = 'sin-ciclo';
-    if (propios.length >= 1) {
-      tipico = mediana(propios);
-      fuente = 'propio';
-    } else if (globalMediana != null) {
-      tipico = globalMediana;
-      fuente = 'global';
-    }
+    const tipico = propios.length >= 1 ? mediana(propios) : null;
+    const fuente: CicloCliente['tipicoFuente'] = tipico != null ? 'propio' : 'sin-ciclo';
+    const sinCiclo = tipico == null;
 
     if (activoPeriodo) {
-      const segKey = tipico == null || (fuente === 'global' && propios.length === 0)
+      const segKey = sinCiclo
         ? 'sin-ciclo'
-        : (SEGMENTO_DEFS.find((s) => tipico! <= s.max)?.key ?? 'trimestral');
+        : (SEGMENTO_DEFS.find((s) => tipico <= s.max)?.key ?? 'trimestral');
       segCounts.set(segKey, (segCounts.get(segKey) || 0) + 1);
     }
 
@@ -228,7 +224,7 @@ export function construirCiclo(facturas: Factura[], periodo: CicloPeriodo = '12m
     const ultima = base.dias[base.dias.length - 1];
     const diasDesde = Math.max(0, Math.round((hoyMs - ultima) / DIA_MS));
     const ratio = tipico != null && tipico > 0 ? diasDesde / tipico : null;
-    const estado: CicloEstado = tipico == null || ratio == null
+    const estado: CicloEstado = sinCiclo || ratio == null
       ? 'sin-ciclo'
       : ratio >= 1.5 ? 'vencido' : ratio >= 0.8 ? 'por-vencer' : 'al-dia';
 
@@ -260,7 +256,7 @@ export function construirCiclo(facturas: Factura[], periodo: CicloPeriodo = '12m
 
   const segmentos: CicloSegmento[] = [
     ...SEGMENTO_DEFS.map((s) => ({ key: s.key, label: s.label, clientes: segCounts.get(s.key) || 0, pct: 0 })),
-    { key: 'sin-ciclo', label: 'Sin ciclo / única', clientes: segCounts.get('sin-ciclo') || 0, pct: 0 },
+    { key: 'sin-ciclo', label: 'Única compra', clientes: segCounts.get('sin-ciclo') || 0, pct: 0 },
   ];
   for (const s of segmentos) s.pct = activosPeriodo > 0 ? (s.clientes / activosPeriodo) * 100 : 0;
 

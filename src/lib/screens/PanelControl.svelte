@@ -47,6 +47,11 @@
     });
   }
   let selectedImageUrl = $state<string | null>(null);
+  // URL blob creada por el visor (solo cuando no había una cacheada). Las URLs
+  // que vienen de blobUrlCache son compartidas con las miniaturas y NO se
+  // deben revocar al cerrar el visor.
+  let previewOwnedUrl: string | null = null;
+  let previewRequestId = 0;
   let pastedImage = $state<Uint8Array | null>(null);
   let pastedImageUrl = $state<string | null>(null);
   let showTaskTrash = $state(false);
@@ -556,23 +561,45 @@
     }
   }
 
-  async function openImagePreview(taskId: number, imageId: number, url?: string | null) {
-    if (selectedImageUrl?.startsWith('blob:')) URL.revokeObjectURL(selectedImageUrl);
-    if (url) {
-      selectedImageUrl = url;
+  function showPreview(url: string, owned = false) {
+    const previousOwned = previewOwnedUrl;
+    previewOwnedUrl = owned ? url : null;
+    selectedImageUrl = url;
+    if (previousOwned && previousOwned !== url) URL.revokeObjectURL(previousOwned);
+  }
+
+  function openImagePreview(taskId: number, imageId: number, url?: string | null) {
+    return openPreview(api.getTaskImageViewUrl(taskId, imageId), url, blobUrlCache.get(blobCacheKey(taskId, imageId)));
+  }
+
+  async function openPreview(endpoint: string, url?: string | null, cachedUrl?: string) {
+    const ready = url || cachedUrl;
+    if (ready) {
+      previewRequestId++;
+      showPreview(ready);
       return;
     }
+    const requestId = ++previewRequestId;
     try {
-      const response = await authenticatedFetch(api.getTaskImageViewUrl(taskId, imageId));
+      const response = await authenticatedFetch(endpoint);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      selectedImageUrl = URL.createObjectURL(await response.blob());
+      const objectUrl = URL.createObjectURL(await response.blob());
+      if (requestId !== previewRequestId) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+      showPreview(objectUrl, true);
     } catch {
-      appStore.showToast('No se pudo cargar la imagen.', 'error');
+      if (requestId === previewRequestId) appStore.showToast('No se pudo cargar la imagen.', 'error');
     }
   }
 
   function closeImagePreview() {
-    if (selectedImageUrl?.startsWith('blob:')) URL.revokeObjectURL(selectedImageUrl);
+    previewRequestId++;
+    if (previewOwnedUrl) {
+      URL.revokeObjectURL(previewOwnedUrl);
+      previewOwnedUrl = null;
+    }
     selectedImageUrl = null;
   }
 
@@ -717,19 +744,12 @@
   async function removeReplyImage(taskId: number, replyId: number, imageId: number) {
     try { await api.deleteTaskReplyImage(taskId, replyId, imageId); evictBlob(taskId, imageId, replyId); await loadReplies(taskId); } catch {}
   }
-  async function openReplyImage(taskId: number, replyId: number, imageId: number, url?: string|null) {
-    if (selectedImageUrl?.startsWith('blob:')) URL.revokeObjectURL(selectedImageUrl);
-    if (url) {
-      selectedImageUrl = url;
-      return;
-    }
-    try {
-      const response = await authenticatedFetch(api.getTaskReplyImageViewUrl(taskId, replyId, imageId));
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      selectedImageUrl = URL.createObjectURL(await response.blob());
-    } catch {
-      appStore.showToast('No se pudo cargar la imagen.', 'error');
-    }
+  function openReplyImage(taskId: number, replyId: number, imageId: number, url?: string|null) {
+    return openPreview(
+      api.getTaskReplyImageViewUrl(taskId, replyId, imageId),
+      url,
+      blobUrlCache.get(blobCacheKey(taskId, imageId, replyId)),
+    );
   }
 
   // ── Imágenes pendientes en el compositor de comentarios ──
@@ -1784,6 +1804,7 @@
     for (const list of Object.values(replyPendingImages)) {
       for (const img of list) URL.revokeObjectURL(img.url);
     }
+    if (previewOwnedUrl) { URL.revokeObjectURL(previewOwnedUrl); previewOwnedUrl = null; }
     for (const key of [...blobUrlCache.keys()]) evictBlobByKey(key);
     for (const t of checkTimers.values()) clearTimeout(t);
     checkTimers.clear();

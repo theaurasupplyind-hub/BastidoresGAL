@@ -20,7 +20,7 @@
   --overlay-dur: 140ms;
   --exit-dur: 120ms;
   --morph-dur: 500ms;
-  --morph-blur: 9px;
+  --morph-blur: 0px; /* sin blur animado: era el costo GPU más alto */
   --morph-backdrop: 260ms;
   --morph-ease: cubic-bezier(.2, .85, .2, 1);
   --kanban-flip: 620ms;

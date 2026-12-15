@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api } from '$lib/api/client';
   import { appStore } from '$lib/stores/appStore.svelte';
   import { cacheStore } from '$lib/stores/cacheStore.svelte';
@@ -28,6 +28,36 @@
   type PeriodoFilter = 'TODOS' | 'VENCIDO' | 'ESTA_SEMANA' | 'PROXIMA_SEMANA' | 'ESTE_MES';
 
   interface ColumnFilters { tipo_entrega: TipoEntregaFilter; periodo: PeriodoFilter; search: string; }
+
+  interface PendingCardDrag {
+    id: number;
+    colIdx: number;
+    startX: number;
+    startY: number;
+    wasSelected: boolean;
+    grabX: number;
+    grabY: number;
+    width: number;
+    height: number;
+    card: Factura;
+  }
+
+  interface PointerDragState {
+    id: number;
+    ids: number[];
+    fromIdx: number;
+    targetIdx: number | null;
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    grabX: number;
+    grabY: number;
+    width: number;
+    height: number;
+    tilt: number;
+    lift: number;
+  }
 
   const FILTER_PRESETS: { label: string; values: Partial<ColumnFilters> }[] = [
     { label: 'Retiran urgentes', values: { tipo_entrega: 'Retira', periodo: 'VENCIDO' } },
@@ -72,6 +102,37 @@
   let inconsistenciasBannerHidden = $state(false);
   let selectedIds = $state<Set<number>>(new Set());
   let draggedCard = $state<{ id: number; colIdx: number } | null>(null);
+  let lastDragPoint: { x: number; y: number } | null = null;
+  let dragGrab = { x: 0, y: 0 };
+  let pointerDrag = $state<PointerDragState | null>(null);
+  let dragCardData = $state<Factura | null>(null);
+  let pendingCardDrag: PendingCardDrag | null = null;
+  let dragFrame = 0;
+  let pointerX = 0;
+  let pointerY = 0;
+
+  // Burbuja de multifunción: cuántas seleccionadas hay en cada columna.
+  let selectedBreakdown = $derived(
+    [
+      ...COLUMNS.map((col, i) => ({
+        key: col.key as string,
+        title: col.title,
+        color: col.color,
+        count: (columns[i]?.cards || []).filter((f) => selectedIds.has(f.id)).length,
+      })),
+      {
+        key: 'EN_ESPERA',
+        title: 'En espera',
+        color: '#3b82f6',
+        count: enEsperaCards.filter((f) => selectedIds.has(f.id)).length,
+      },
+    ].filter((col) => col.count > 0)
+  );
+
+  function selectedInCol(idx: number) {
+    const list = idx === EN_ESPERA_COL_IDX ? enEsperaCards : columns[idx]?.cards || [];
+    return list.filter((f) => selectedIds.has(f.id)).length;
+  }
   let showItemsModal = $state(false);
   let modalItems = $state<InvoiceItem[]>([]);
   let modalTitle = $state('');
@@ -586,6 +647,7 @@
       return;
     }
 
+    const before = captureCardRects();
     const fields = transitionFields(fromIdx, toIdx, todayStr);
     const movable = fields ? cards : [];
     const movableIds = new Set(movable.map(c => c.id));
@@ -614,6 +676,28 @@
       }
       columns = [...columns];
       facturas = facturas.map(f => (movableIds.has(f.id) ? { ...f, ...(fields as any) } : f));
+
+      // FLIP: las cartas viajan desde su posición anterior (o desde el cursor
+      // para la que se está arrastrando) hasta su lugar definitivo.
+      const primaryId = draggedCard?.id ?? null;
+      const point = lastDragPoint;
+      const grab = { ...dragGrab };
+      const fromRect = primaryId != null ? before.get(primaryId) : null;
+      const primary =
+        primaryId != null && point && fromRect && movableIds.has(primaryId)
+          ? {
+              id: primaryId,
+              rect: {
+                left: point.x - grab.x,
+                top: point.y - grab.y,
+                width: fromRect.width,
+                height: fromRect.height,
+              },
+              grabX: grab.x,
+              grabY: grab.y,
+            }
+          : null;
+      tick().then(() => flipCards(before, primary));
     }
 
     try {
@@ -730,57 +814,243 @@
     invoicePrintColIdx = -1;
   }
 
-  // Drag & Drop handlers
-  function handleDragStart(e: DragEvent, cardId: number, colIdx: number) {
-    if (!selectedIds.has(cardId)) {
-      selectedIds = new Set([cardId]);
+  // Drag por pointer events: clon propio, opaco, con burbuja centrada.
+  function captureCardRects(): Map<number, DOMRect> {
+    const map = new Map<number, DOMRect>();
+    document.querySelectorAll<HTMLElement>('.kanban-card[data-card-id]').forEach((el) => {
+      map.set(Number(el.dataset.cardId), el.getBoundingClientRect());
+    });
+    return map;
+  }
+
+  function flipCards(
+    before: Map<number, DOMRect>,
+    primary: { id: number; rect: { left: number; top: number; width: number; height: number }; grabX: number; grabY: number } | null,
+  ) {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--kanban-flip').trim();
+    const duration = raw ? (raw.endsWith('ms') ? parseFloat(raw) : parseFloat(raw) * 1000) : 620;
+    const easing = 'cubic-bezier(.22, 1, .36, 1)';
+    const inView = (rect: { left: number; top: number; width: number; height: number }) =>
+      rect.left + rect.width > 0 &&
+      rect.left < window.innerWidth &&
+      rect.top + rect.height > 0 &&
+      rect.top < window.innerHeight;
+
+    document.querySelectorAll<HTMLElement>('.kanban-card[data-card-id]').forEach((el) => {
+      const id = Number(el.dataset.cardId);
+      const now = el.getBoundingClientRect();
+      const from = primary?.id === id ? primary.rect : before.get(id);
+      if (!from) return;
+      // No animar tarjetas fuera de la vista (columnas con scroll largo).
+      if (!inView(now) && !inView(from)) return;
+
+      const dx = from.left - now.left;
+      const dy = from.top - now.top;
+      const sx = now.width > 0 ? from.width / now.width : 1;
+      const sy = now.height > 0 ? from.height / now.height : 1;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(sx - 1) < 0.005 && Math.abs(sy - 1) < 0.005) return;
+
+      const origin = primary?.id === id ? `${primary.grabX}px ${primary.grabY}px` : '0 0';
+      el.style.position = 'relative';
+      el.style.zIndex = '3';
+      const anim = el.animate(
+        [
+          { transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`, transformOrigin: origin },
+          { transform: 'translate3d(0, 0, 0) scale(1, 1)', transformOrigin: origin },
+        ],
+        { duration, easing, fill: 'both' },
+      );
+      anim.finished
+        .catch(() => {})
+        .finally(() => {
+          el.style.position = '';
+          el.style.zIndex = '';
+        });
+    });
+  }
+
+  function cardsOfCol(idx: number): Factura[] {
+    return idx === EN_ESPERA_COL_IDX ? enEsperaCards : columns[idx]?.cards || [];
+  }
+
+  function canDrop(fromIdx: number, toIdx: number) {
+    if (fromIdx === toIdx) return false;
+    if (fromIdx === EN_ESPERA_COL_IDX) return toIdx === 2 || toIdx === 3;
+    if (toIdx === EN_ESPERA_COL_IDX) return fromIdx === 2 || fromIdx === 3;
+    return true;
+  }
+
+  function colColorOf(idx: number) {
+    return idx === EN_ESPERA_COL_IDX ? '#3b82f6' : COLUMNS[idx]?.color ?? '#dc3545';
+  }
+
+  function clearHighlights() {
+    for (let i = 0; i < columns.length; i++) columns[i].highlight = false;
+    enEsperaHighlight = false;
+    columns = [...columns];
+  }
+
+  function handleCardPointerDown(event: PointerEvent, card: Factura, colIdx: number) {
+    if (event.button !== 0) return;
+    const target = event.target as Element;
+    const interactive = target.closest(
+      'md-checkbox, button, input, select, textarea, a, .item-more, .card-open, .edit-btn',
+    );
+    if (interactive && interactive !== event.currentTarget) return;
+
+    const el = event.currentTarget as HTMLElement;
+    const rect = el.getBoundingClientRect();
+    pendingCardDrag = {
+      id: card.id,
+      colIdx,
+      startX: event.clientX,
+      startY: event.clientY,
+      wasSelected: selectedIds.has(card.id),
+      grabX: event.clientX - rect.left,
+      grabY: event.clientY - rect.top,
+      width: rect.width,
+      height: rect.height,
+      card,
+    };
+    event.preventDefault();
+    pointerX = event.clientX;
+    pointerY = event.clientY;
+    window.addEventListener('pointermove', onCardPointerMove, { passive: true });
+    window.addEventListener('pointerup', onCardPointerUp);
+    window.addEventListener('pointercancel', onCardPointerUp);
+  }
+
+  // pointermove puede llegar a 1000 Hz: se aplica como máximo una vez por frame.
+  function onCardPointerMove(event: PointerEvent) {
+    pointerX = event.clientX;
+    pointerY = event.clientY;
+    if (dragFrame) return;
+    dragFrame = requestAnimationFrame(() => {
+      dragFrame = 0;
+      applyCardPointerDrag(pointerX, pointerY);
+    });
+  }
+
+  function applyCardPointerDrag(clientX: number, clientY: number) {
+    if (pendingCardDrag && !pointerDrag) {
+      const dx = clientX - pendingCardDrag.startX;
+      const dy = clientY - pendingCardDrag.startY;
+      if (Math.hypot(dx, dy) < 5) return;
+
+      const state = pendingCardDrag;
+      if (!state.wasSelected) selectedIds = new Set([state.id]);
+
+      const ids = cardsOfCol(state.colIdx)
+        .filter((factura) => selectedIds.has(factura.id))
+        .map((factura) => factura.id);
+      if (!ids.includes(state.id)) ids.push(state.id);
+
+      pointerDrag = {
+        id: state.id,
+        ids,
+        fromIdx: state.colIdx,
+        targetIdx: null,
+        startX: state.startX,
+        startY: state.startY,
+        x: clientX,
+        y: clientY,
+        grabX: state.grabX,
+        grabY: state.grabY,
+        width: state.width,
+        height: state.height,
+        tilt: 0,
+        lift: 0,
+      };
+      dragCardData = state.card;
+      draggedCard = { id: state.id, colIdx: state.colIdx };
+      dragGrab = { x: state.grabX, y: state.grabY };
+      lastDragPoint = { x: clientX, y: clientY };
+      pendingCardDrag = null;
     }
-    draggedCard = { id: cardId, colIdx };
-    e.dataTransfer!.effectAllowed = 'move';
-    e.dataTransfer!.setData('text/plain', String(cardId));
-    const card = e.currentTarget as HTMLElement;
-    card.style.opacity = '0.4';
+
+    if (!pointerDrag) return;
+
+    const dx = clientX - pointerDrag.startX;
+    const dy = clientY - pointerDrag.startY;
+    pointerDrag.x = clientX;
+    pointerDrag.y = clientY;
+    pointerDrag.tilt = Math.max(-6, Math.min(6, dx * 0.06));
+    pointerDrag.lift = Math.min(1, Math.hypot(dx, dy) / 36);
+    lastDragPoint = { x: clientX, y: clientY };
+
+    const el = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>('[data-kanban-col]');
+    const over = el ? Number(el.dataset.kanbanCol) : null;
+    const next = over != null && canDrop(pointerDrag.fromIdx, over) ? over : null;
+    if (pointerDrag.targetIdx !== next) {
+      pointerDrag.targetIdx = next;
+      for (let i = 0; i < columns.length; i++) columns[i].highlight = next === i;
+      enEsperaHighlight = next === EN_ESPERA_COL_IDX;
+      columns = [...columns];
+    }
   }
 
-  function handleDragEnd(e: DragEvent) {
-    const card = e.currentTarget as HTMLElement;
-    card.style.opacity = '1';
-    for (const col of columns) col.highlight = false;
-    columns = columns;
-    draggedCard = null;
+  function removeCardDragListeners() {
+    if (dragFrame) {
+      cancelAnimationFrame(dragFrame);
+      dragFrame = 0;
+    }
+    window.removeEventListener('pointermove', onCardPointerMove);
+    window.removeEventListener('pointerup', onCardPointerUp);
+    window.removeEventListener('pointercancel', onCardPointerUp);
   }
 
-  function handleDragOver(e: DragEvent, colIdx: number) {
-    e.preventDefault();
-    e.dataTransfer!.dropEffect = 'move';
-    if (draggedCard && draggedCard.colIdx !== colIdx) {
-      if (colIdx === EN_ESPERA_COL_IDX) {
-        enEsperaHighlight = true;
-      } else {
-        columns[colIdx].highlight = true;
-        columns = columns;
+  function onCardPointerUp(event: PointerEvent) {
+    removeCardDragListeners();
+    const cancelled = event.type === 'pointercancel';
+    if (!cancelled && (pendingCardDrag || pointerDrag)) {
+      applyCardPointerDrag(event.clientX, event.clientY);
+    }
+    if (cancelled) {
+      pendingCardDrag = null;
+      if (pointerDrag) pointerDrag.targetIdx = null;
+    }
+
+    if (!pointerDrag) {
+      if (pendingCardDrag) {
+        toggleSelect(pendingCardDrag.id);
+        pendingCardDrag = null;
+      }
+      return;
+    }
+
+    const state = pointerDrag;
+    const target = state.targetIdx;
+    lastDragPoint = { x: state.x, y: state.y };
+    pointerDrag = null;
+    dragCardData = null;
+    clearHighlights();
+
+    if (target != null && target !== state.fromIdx) {
+      showHelpBanner = false;
+      void moveCards(state.fromIdx, target);
+    } else {
+      const before = captureCardRects();
+      const fromRect = before.get(state.id);
+      if (fromRect) {
+        tick().then(() =>
+          flipCards(before, {
+            id: state.id,
+            rect: {
+              left: state.x - state.grabX,
+              top: state.y - state.grabY,
+              width: fromRect.width,
+              height: fromRect.height,
+            },
+            grabX: state.grabX,
+            grabY: state.grabY,
+          }),
+        );
       }
     }
-  }
 
-  function handleDragLeave(colIdx: number) {
-    if (colIdx === EN_ESPERA_COL_IDX) {
-      enEsperaHighlight = false;
-    } else {
-      columns[colIdx].highlight = false;
-      columns = columns;
-    }
-  }
-
-  async function handleDrop(e: DragEvent, toIdx: number) {
-    e.preventDefault();
-    for (const col of columns) col.highlight = false;
-    columns = columns;
-    enEsperaHighlight = false;
-    if (draggedCard && draggedCard.colIdx !== toIdx) {
-      await moveCards(draggedCard.colIdx, toIdx);
-      showHelpBanner = false;
-    }
+    draggedCard = null;
+    lastDragPoint = null;
   }
 
   function openCard(id: number) {
@@ -883,22 +1153,7 @@
   });
 </script>
 
-<div class="kanban">
-  {#snippet cardTemplate(card: Factura, colIdx: number)}
-    <div
-      class="kanban-card"
-      class:selected={selectedIds.has(card.id)}
-      class:editing={editingCardId === card.id}
-      class:no-confirmado={card._no_confirmado}
-      draggable="true"
-      ondragstart={(e) => handleDragStart(e, card.id, colIdx)}
-      ondragend={handleDragEnd}
-      onclick={(e) => { e.stopPropagation(); toggleSelect(card.id); }}
-      oncontextmenu={(e) => handleCardContextMenu(e, card)}
-      role="button"
-      tabindex="0"
-      onkeydown={(e) => { if (e.key === 'Escape') { cancelEdit(); e.preventDefault(); } else if (e.key === 'Enter') { toggleSelect(card.id); e.preventDefault(); } }}
-    >
+{#snippet cardInner(card: Factura)}
       <div class="card-body">
         <div class="card-header-row">
           <span class="card-cliente">{card.cliente_nombre || 'Sin nombre'}</span>
@@ -957,9 +1212,36 @@
           <span class="card-open" onclick={(e) => { e.stopPropagation(); openCard(card.id); }} role="button" tabindex="0" onkeydown={(e) => e.key === 'Enter' && openCard(card.id)}>→</span>
         </div>
       </div>
+  {/snippet}
+
+  {#snippet cardTemplate(card: Factura, colIdx: number)}
+    <div
+      class="kanban-card"
+      class:selected={selectedIds.has(card.id)}
+      class:editing={editingCardId === card.id}
+      class:no-confirmado={card._no_confirmado}
+      class:is-dragging={pointerDrag?.ids.includes(card.id)}
+      data-card-id={card.id}
+      onpointerdown={(event) => handleCardPointerDown(event, card, colIdx)}
+      onclick={(event) => event.stopPropagation()}
+      oncontextmenu={(event) => handleCardContextMenu(event, card)}
+      role="button"
+      tabindex="0"
+      onkeydown={(event) => {
+        if (event.key === 'Escape') {
+          cancelEdit();
+          event.preventDefault();
+        } else if (event.key === 'Enter') {
+          toggleSelect(card.id);
+          event.preventDefault();
+        }
+      }}
+    >
+      {@render cardInner(card)}
     </div>
   {/snippet}
 
+<div class="kanban">
   <button class="kanban-reload-btn" onclick={reloadKanban} disabled={loading} title="Recargar datos">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class:spin={loading}>
       <polyline points="23 4 23 10 17 10"/>
@@ -1013,16 +1295,17 @@
       <div
         class="kanban-col"
         class:highlight={columns[i]?.highlight}
+        data-kanban-col={i}
         style="grid-row: 1 / 3;"
-        ondragenter={(e) => e.preventDefault()}
-        ondragover={(e) => handleDragOver(e, i)}
-        ondragleave={() => handleDragLeave(i)}
-        ondrop={(e) => handleDrop(e, i)}
       >
         <div class="col-header" style="--col-color: {col.color};">
           <span>{col.icon} {col.title}</span>
           <div class="col-header-right">
-            {#if hasActiveFilters(col.key)}
+            {#if selectedIds.size > 0 && selectedInCol(i) > 0}
+              <span class="col-count col-count-sel">
+                <b class="col-count-bubble">{selectedInCol(i)}</b>/{columns[i]?.cards.length || 0}
+              </span>
+            {:else if hasActiveFilters(col.key)}
               {@const filtered = columns[i]?.cards.length || 0}
               {@const total = facturas.filter(f => f.estado_kanban === col.key).length}
               <span class="col-count">{filtered}/{total}</span>
@@ -1067,7 +1350,7 @@
             >▾</button>
           </div>
         </div>
-        <div class="col-body" ondragenter={(e) => e.preventDefault()} ondragover={(e) => handleDragOver(e, i)} ondrop={(e) => handleDrop(e, i)} onclick={() => deselectAll()}>
+        <div class="col-body" onclick={() => deselectAll()}>
           {#if loading && columns[i]?.cards.length === 0}
             <div class="col-loading">Cargando...</div>
           {:else if (columns[i]?.cards.length || 0) === 0}
@@ -1095,16 +1378,19 @@
     <div
       class="kanban-col"
       class:highlight={columns[3]?.highlight}
+      data-kanban-col="3"
       style="grid-column: 7; grid-row: {enEsperaOpen ? '1 / 2' : '1 / 3'};"
-      ondragenter={(e) => e.preventDefault()}
-      ondragover={(e) => handleDragOver(e, 3)}
-      ondragleave={() => handleDragLeave(3)}
-      ondrop={(e) => handleDrop(e, 3)}
     >
       <div class="col-header" style="--col-color: #6c757d;">
         <span>🚚 Entregados</span>
         <div class="col-header-right">
-          <span class="col-count">{columns[3]?.cards.length || 0}</span>
+          {#if selectedIds.size > 0 && selectedInCol(3) > 0}
+            <span class="col-count col-count-sel">
+              <b class="col-count-bubble">{selectedInCol(3)}</b>/{columns[3]?.cards.length || 0}
+            </span>
+          {:else}
+            <span class="col-count">{columns[3]?.cards.length || 0}</span>
+          {/if}
           <button
             class="filter-btn"
             class:filter-active={hasActiveFilters('ENTREGADO')}
@@ -1113,7 +1399,7 @@
           >▾</button>
         </div>
       </div>
-      <div class="col-body" ondragenter={(e) => e.preventDefault()} ondragover={(e) => handleDragOver(e, 3)} ondrop={(e) => handleDrop(e, 3)} onclick={() => deselectAll()}>
+      <div class="col-body" onclick={() => deselectAll()}>
         {#if loading && (columns[3]?.cards.length || 0) === 0}
           <div class="col-loading">Cargando...</div>
         {:else if (columns[3]?.cards.length || 0) === 0}
@@ -1135,15 +1421,18 @@
       class="kanban-col"
       class:highlight={enEsperaHighlight}
       class:collapsed={!enEsperaOpen}
+      data-kanban-col={EN_ESPERA_COL_IDX}
       style="grid-column: 7; grid-row: 2 / 3;"
-      ondragenter={(e) => e.preventDefault()}
-      ondragover={(e) => handleDragOver(e, EN_ESPERA_COL_IDX)}
-      ondragleave={() => handleDragLeave(EN_ESPERA_COL_IDX)}
-      ondrop={(e) => handleDrop(e, EN_ESPERA_COL_IDX)}
     >
-      <div class="col-header" style="background:#3b82f6;cursor:pointer;" onclick={() => enEsperaOpen = !enEsperaOpen} role="button" tabindex="0" onkeydown={(e) => e.key === 'Enter' && (enEsperaOpen = !enEsperaOpen)}>
+      <div class="col-header" style="background:#3b82f6;--col-color:#3b82f6;cursor:pointer;" onclick={() => enEsperaOpen = !enEsperaOpen} role="button" tabindex="0" onkeydown={(e) => e.key === 'Enter' && (enEsperaOpen = !enEsperaOpen)}>
         <span>{enEsperaOpen ? '▼' : '▶'} ⏳ En espera</span>
-        <span class="col-count">{enEsperaCards.length}</span>
+        {#if selectedIds.size > 0 && selectedInCol(EN_ESPERA_COL_IDX) > 0}
+          <span class="col-count col-count-sel">
+            <b class="col-count-bubble">{selectedInCol(EN_ESPERA_COL_IDX)}</b>/{enEsperaCards.length}
+          </span>
+        {:else}
+          <span class="col-count">{enEsperaCards.length}</span>
+        {/if}
       </div>
       {#if enEsperaOpen}
         <div class="col-body" onclick={() => deselectAll()}>
@@ -1160,8 +1449,16 @@
   </div>
 
   {#if selectedIds.size > 0}
-    <div class="kanban-footer">
-      <span class="kanban-footer-count">{selectedIds.size} seleccionada(s)</span>
+    <div class="kanban-footer kanban-footer-bubble">
+      <div class="kf-left">
+        <span class="kf-bubble">{selectedIds.size}</span>
+        <span class="kf-label">seleccionada(s)</span>
+        <div class="kf-chips">
+          {#each selectedBreakdown as item (item.key)}
+            <span class="kf-chip" style="--chip: {item.color};"><i></i>{item.count} {item.title}</span>
+          {/each}
+        </div>
+      </div>
       <button class="kanban-footer-deselect" onclick={deselectAll}>✕ Deseleccionar</button>
     </div>
   {/if}
@@ -1280,6 +1577,19 @@
     onPrinted={() => loadData()}
   />
 </div>
+
+{#if pointerDrag && dragCardData}
+  <div
+    class="kanban-floating"
+    class:multi={pointerDrag.ids.length > 1}
+    style="width: {pointerDrag.width}px; height: {pointerDrag.height}px; --col-color: {colColorOf(pointerDrag.fromIdx)}; --lift: {pointerDrag.lift}; transform: translate3d({pointerDrag.x - pointerDrag.grabX}px, {pointerDrag.y - pointerDrag.grabY}px, 0) rotate({pointerDrag.tilt}deg) scale({1 + pointerDrag.lift * 0.03}); transform-origin: {pointerDrag.grabX}px {pointerDrag.grabY}px;"
+  >
+    <div class="kanban-card selected kanban-floating-card" style="--col-color: {colColorOf(pointerDrag.fromIdx)};">
+      {@render cardInner(dragCardData)}
+    </div>
+    <span class="kanban-drag-count">{pointerDrag.ids.length}</span>
+  </div>
+{/if}
 
 <style>
   .kanban {
@@ -1506,6 +1816,27 @@
     padding: 0.143rem 0.714rem;
     font-size: 0.92rem;
     font-weight: 700;
+  }
+  /* Burbuja: seleccionadas / total en la cabecera. */
+  .col-count-sel {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    background: #fff;
+    color: var(--col-color, #3b82f6);
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35);
+  }
+  .col-count-bubble {
+    display: grid;
+    place-items: center;
+    width: 1.15rem;
+    height: 1.15rem;
+    border-radius: 50%;
+    background: var(--col-color, #3b82f6);
+    color: #fff;
+    font-size: 0.72rem;
+    font-weight: 800;
+    line-height: 1;
   }
   .col-body {
     flex: 1;
@@ -1770,6 +2101,7 @@
     line-height: 1;
   }
   .kanban-card.no-confirmado { opacity: 0.55; }
+  .kanban-card.is-dragging { opacity: 0.4; }
   .card-no-confirmado-badge {
     font-size: 0.7rem;
     font-weight: 700;
@@ -1872,10 +2204,55 @@
     border-radius: 0.571rem;
     flex-shrink: 0;
   }
-  .kanban-footer-count {
+  .kanban-footer-bubble {
+    gap: 0.857rem;
+    flex-wrap: wrap;
+  }
+  .kf-left {
+    display: flex;
+    align-items: center;
+    gap: 0.571rem;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .kf-bubble {
+    display: grid;
+    place-items: center;
+    width: 1.9rem;
+    height: 1.9rem;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    font-size: 0.9rem;
+    font-weight: 800;
+  }
+  .kf-label {
     font-size: 0.85rem;
     font-weight: 600;
     color: var(--accent);
+  }
+  .kf-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.357rem;
+  }
+  .kf-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.286rem;
+    padding: 0.143rem 0.5rem;
+    border: 1px solid var(--border-light);
+    border-radius: 99rem;
+    background: var(--bg-inset);
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .kf-chip i {
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background: var(--chip);
   }
   .kanban-footer-deselect {
     padding: 0.357rem 0.857rem;
@@ -1891,5 +2268,56 @@
   .kanban-footer-deselect:hover {
     background: var(--bg-hover);
     border-color: var(--border-focus);
+  }
+
+  /* Clon flotante propio del drag (opaco, con pila y burbuja centrada). */
+  .kanban-floating {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 99999;
+    pointer-events: none;
+    will-change: transform;
+  }
+  .kanban-floating-card {
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
+    cursor: grabbing;
+    box-shadow: 0 calc(12px * var(--lift, 1)) calc(32px * var(--lift, 1)) rgba(0, 0, 0, calc(0.22 * var(--lift, 1)));
+  }
+  .kanban-floating.multi::before,
+  .kanban-floating.multi::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border: 0.143rem solid var(--border);
+    border-radius: 0.429rem;
+    background: var(--bg-card);
+    box-shadow: 0 0.143rem 0.429rem rgba(0, 0, 0, 0.12);
+  }
+  .kanban-floating.multi::before {
+    transform: translate(4px, 4px) rotate(1.6deg);
+  }
+  .kanban-floating.multi::after {
+    transform: translate(8px, 8px) rotate(3.2deg);
+  }
+  .kanban-drag-count {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    display: grid;
+    place-items: center;
+    width: 2.7rem;
+    height: 2.7rem;
+    border: 2px solid #fff;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    font-size: 1.05rem;
+    font-weight: 800;
+    box-shadow: 0 0.25rem 0.75rem rgba(0, 0, 0, 0.25);
   }
 </style>

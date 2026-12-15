@@ -60,6 +60,10 @@ function isOverlay(el: Element): el is HTMLElement {
 }
 
 function findCard(overlay: HTMLElement): HTMLElement | null {
+  // La tarjeta casi siempre es hija directa: evitamos recorrer todo el modal.
+  for (const child of Array.from(overlay.children)) {
+    if (child !== overlay && child.matches(CARD_SELECTOR)) return child as HTMLElement
+  }
   const cards = overlay.querySelectorAll<HTMLElement>(CARD_SELECTOR)
   for (const card of cards) {
     if (card !== overlay) return card
@@ -68,8 +72,11 @@ function findCard(overlay: HTMLElement): HTMLElement | null {
 }
 
 function collect(root: Element): HTMLElement[] {
+  // Camino rápido: el nodo agregado/quitado ya es el overlay.
+  if (isOverlay(root) && findCard(root)) return [root]
+
+  if (!root.childElementCount) return []
   const found: HTMLElement[] = []
-  if (isOverlay(root) && findCard(root)) found.push(root)
   root.querySelectorAll<HTMLElement>('[class*="overlay"]').forEach((el) => {
     if (el !== root && isOverlay(el) && findCard(el)) found.push(el)
   })
@@ -115,7 +122,7 @@ function intro(overlay: HTMLElement) {
   const radius = getComputedStyle(card).borderRadius || '0.857rem'
   const duration = cssTime('--morph-dur', 500)
   const overlayDuration = cssTime('--morph-backdrop', 260)
-  const blur = cssPx('--morph-blur', 9)
+  const blur = cssPx('--morph-blur', 0)
   const ease = cssValue('--morph-ease', 'cubic-bezier(.2, .85, .2, 1)')
   const easeOut = cssValue('--ease-out', 'cubic-bezier(.4, 0, .2, 1)')
 
@@ -124,23 +131,23 @@ function intro(overlay: HTMLElement) {
   card.style.animation = 'none'
   card.style.transformOrigin = 'center center'
 
-  card.animate(
-    [
-      {
-        transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
-        opacity: 0,
-        filter: `blur(${blur}px)`,
-        borderRadius: '999px',
-      },
-      {
-        transform: 'translate(0, 0) scale(1, 1)',
-        opacity: 1,
-        filter: 'blur(0px)',
-        borderRadius: radius,
-      },
-    ],
-    { duration, easing: ease, fill: 'both' }
-  )
+  const start: Keyframe = {
+    transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
+    opacity: 0,
+    borderRadius: '999px',
+  }
+  const end: Keyframe = {
+    transform: 'translate(0, 0) scale(1, 1)',
+    opacity: 1,
+    borderRadius: radius,
+  }
+  // El blur animado es lo más caro en GPU; solo se usa si el token no es 0.
+  if (blur > 0) {
+    start.filter = `blur(${blur}px)`
+    end.filter = 'blur(0px)'
+  }
+
+  card.animate([start, end], { duration, easing: ease, fill: 'both' })
 
   overlay.animate([{ opacity: 0 }, { opacity: 1 }], {
     duration: overlayDuration,
@@ -183,8 +190,10 @@ function outro(overlay: HTMLElement) {
   if (reduced()) return
   const originalCard = findCard(overlay)
   if (!originalCard) return
-  // Modales gigantes (listas largas) no se clonan: el cierre queda instantáneo.
-  if (overlay.getElementsByTagName('*').length > 1200) return
+  // Modales pesados no se clonan: el cierre queda instantáneo para no gastar
+  // layout/pintura en un DOM grande ni en canvas/video.
+  if (overlay.getElementsByTagName('*').length > 500) return
+  if (overlay.querySelector('canvas, video, iframe')) return
 
   let clone: HTMLElement
   try {
@@ -214,7 +223,6 @@ function outro(overlay: HTMLElement) {
   syncTree(overlay, clone)
 
   const overlayBackground = getComputedStyle(overlay).backgroundColor
-  const overlayFilter = getComputedStyle(overlay).backdropFilter
   clone.style.background = 'transparent'
 
   const backdrop = document.createElement('div')
@@ -225,7 +233,6 @@ function outro(overlay: HTMLElement) {
     pointerEvents: 'none',
     zIndex: '0',
   })
-  if (overlayFilter && overlayFilter !== 'none') backdrop.style.backdropFilter = overlayFilter
   clone.prepend(backdrop)
 
   cloneCard.style.animation = 'none'
@@ -239,7 +246,7 @@ function outro(overlay: HTMLElement) {
   const radius = getComputedStyle(cloneCard).borderRadius || '0.857rem'
   const duration = cssTime('--morph-dur', 500)
   const overlayDuration = cssTime('--morph-backdrop', 260)
-  const blur = cssPx('--morph-blur', 9)
+  const blur = cssPx('--morph-blur', 0)
   const ease = cssValue('--morph-ease', 'cubic-bezier(.2, .85, .2, 1)')
   const easeOut = cssValue('--ease-out', 'cubic-bezier(.4, 0, .2, 1)')
 
@@ -249,23 +256,22 @@ function outro(overlay: HTMLElement) {
     fill: 'both',
   })
 
-  cloneCard.animate(
-    [
-      {
-        transform: 'translate(0, 0) scale(1, 1)',
-        opacity: 1,
-        filter: 'blur(0px)',
-        borderRadius: radius,
-      },
-      {
-        transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
-        opacity: 0,
-        filter: `blur(${blur}px)`,
-        borderRadius: '999px',
-      },
-    ],
-    { duration, easing: ease, fill: 'both' }
-  )
+  const start: Keyframe = {
+    transform: 'translate(0, 0) scale(1, 1)',
+    opacity: 1,
+    borderRadius: radius,
+  }
+  const end: Keyframe = {
+    transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
+    opacity: 0,
+    borderRadius: '999px',
+  }
+  if (blur > 0) {
+    start.filter = 'blur(0px)'
+    end.filter = `blur(${blur}px)`
+  }
+
+  cloneCard.animate([start, end], { duration, easing: ease, fill: 'both' })
 
   setTimeout(() => clone.remove(), duration + 40)
 }
@@ -306,7 +312,7 @@ export function installModalMorph(): () => void {
     if (element) lastPointer = { el: element, at: performance.now() }
   }
 
-  document.addEventListener('pointerdown', onPointerDown, true)
+  document.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true })
   observer = new MutationObserver(onMutations)
   observer.observe(document.body, { childList: true, subtree: true })
 

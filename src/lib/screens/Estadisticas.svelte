@@ -18,6 +18,10 @@
   import { construirCiclo } from '$lib/utils/cicloCompra';
   import type { CicloPeriodo, CicloFiltro, CicloEstado } from '$lib/utils/cicloCompra';
   import Modal from '$lib/components/Modal.svelte';
+  import RevisarDuplicadoModal from '$lib/components/RevisarDuplicadoModal.svelte';
+  import { appStore } from '$lib/stores/appStore.svelte';
+  import { buscarCandidatosDuplicado, clientesConNombreParecido, normalizarTelefono, parKey } from '$lib/utils/duplicadosClientes';
+  import type { ClienteCandidato } from '$lib/utils/duplicadosClientes';
   import { Chart, BarController, BarElement, CategoryScale, LinearScale, Tooltip, Legend, LineController, LineElement, PointElement, DoughnutController, ArcElement } from 'chart.js';
   import ChartDataLabels from 'chartjs-plugin-datalabels';
   Chart.register(BarController, BarElement, CategoryScale, LinearScale, Tooltip, Legend, LineController, LineElement, PointElement, DoughnutController, ArcElement, ChartDataLabels);
@@ -193,7 +197,7 @@
   // los intervalos propios del cliente.
   let cicloPeriodo = $state<CicloPeriodo>('12m');
   let cicloQuery = $state('');
-  let cicloFiltro = $state<CicloFiltro>('todos');
+  let cicloFiltro = $state<CicloFiltro | 'tel-igual' | 'nombre-parecido'>('todos');
   let cicloCanvas = $state<HTMLCanvasElement | undefined>(undefined);
   let cicloSegCanvas = $state<HTMLCanvasElement | undefined>(undefined);
   let cicloEvoCanvas = $state<HTMLCanvasElement | undefined>(undefined);
@@ -203,12 +207,19 @@
   let cicloData = $derived.by(() => construirCiclo(facturasRec, cicloPeriodo));
   let cicloClientesVis = $derived.by(() => {
     const q = normalizeTexto(cicloQuery);
-    return cicloData.clientes.filter(
-      (c) => (cicloFiltro === 'todos' || c.estado === cicloFiltro) && (!q || normalizeTexto(c.nombre).includes(q)),
-    );
+    return cicloData.clientes.filter((c) => {
+      const okFiltro = cicloFiltro === 'todos'
+        ? true
+        : cicloFiltro === 'tel-igual'
+          ? clientesTelefonoDuplicado.has(c.clienteId)
+          : cicloFiltro === 'nombre-parecido'
+            ? clientesNombreParecido.has(c.clienteId)
+            : c.estado === cicloFiltro;
+      return okFiltro && (!q || normalizeTexto(c.nombre).includes(q));
+    });
   });
   const CICLO_ESTADO_LABEL: Record<CicloEstado, string> = {
-    'al-dia': 'Al día', 'por-vencer': 'Por vencer', vencido: 'Vencido', 'sin-ciclo': 'Sin ciclo',
+    'al-dia': 'Al día', 'por-vencer': 'Por vencer', vencido: 'Vencido', 'sin-ciclo': 'Única compra',
   };
   const CICLO_SEG_COLORES = ['#4361ee', '#e67e22', '#27ae60', '#8e44ad', '#d4ac0d', '#95a5a6'];
   // Modal metodológico (botón ⓘ de cada tab nuevo)
@@ -280,6 +291,102 @@
   let clientes = $state<Cliente[]>([]);
   let totalClientes = $state(0);
   let clientesActivos = $state(0);
+
+  // ── Posibles clientes duplicados (tab Ciclo de compra) ──
+  // Cada cliente con una sola compra queda "En duda": puede ser el mismo
+  // cliente escrito distinto. El usuario revisa la factura, ve los candidatos
+  // (mismo teléfono / nombre parecido) y decide fusionar o descartar.
+  const DUPLICADOS_DESCARTADOS_KEY = 'ciclo_duplicados_descartados_v1';
+  function cargarDescartados(): Set<string> {
+    try {
+      if (typeof localStorage === 'undefined') return new Set();
+      return new Set<string>(JSON.parse(localStorage.getItem(DUPLICADOS_DESCARTADOS_KEY) || '[]'));
+    } catch { return new Set(); }
+  }
+  let duplicadosDescartados = $state<Set<string>>(cargarDescartados());
+  function guardarDescartados() {
+    try { localStorage.setItem(DUPLICADOS_DESCARTADOS_KEY, JSON.stringify([...duplicadosDescartados])); } catch {}
+  }
+  let duplicadoClienteId = $state<number | null>(null);
+  let clientesDuplicadosBase: Cliente[] = $derived.by(() => {
+    const list: Cliente[] = [...clientes];
+    const ids = new Set(list.map(c => c.id));
+    const phoneById = new Map<number, string>();
+    for (const f of facturasRec) {
+      if (f.cliente_id != null && f.cliente_telefono && !phoneById.has(f.cliente_id)) {
+        phoneById.set(f.cliente_id, f.cliente_telefono);
+      }
+    }
+    for (const c of cicloData.clientes) {
+      if (ids.has(c.clienteId)) continue;
+      ids.add(c.clienteId);
+      list.push({
+        id: c.clienteId,
+        nombre: c.nombre,
+        domicilio: '',
+        telefono: phoneById.get(c.clienteId) ?? '',
+        taller: '',
+        estudiante: '',
+      });
+    }
+    return list;
+  });
+  let clientesTelefonoDuplicado: Set<number> = $derived.by(() => {
+    const groups = new Map<string, number[]>();
+    for (const c of clientesDuplicadosBase) {
+      const tel = normalizarTelefono(c.telefono);
+      if (!tel) continue;
+      const arr = groups.get(tel);
+      if (arr) arr.push(c.id);
+      else groups.set(tel, [c.id]);
+    }
+    const ids = new Set<number>();
+    for (const arr of groups.values()) {
+      if (arr.length > 1) for (const id of arr) ids.add(id);
+    }
+    return ids;
+  });
+  let clientesNombreParecido: Set<number> = $derived.by(() => clientesConNombreParecido(clientesDuplicadosBase));
+  let duplicadoCliente: Cliente | null = $derived.by(() =>
+    duplicadoClienteId == null
+      ? null
+      : clientesDuplicadosBase.find(c => c.id === duplicadoClienteId) ?? null
+  );
+  let duplicadoFacturas: Factura[] = $derived.by(() =>
+    duplicadoClienteId == null
+      ? []
+      : facturasRec
+          .filter(f => f.cliente_id === duplicadoClienteId)
+          .sort((a, b) => (b.fecha || '').localeCompare(a.fecha || '') || b.id - a.id)
+  );
+  let duplicadoCandidatos: ClienteCandidato[] = $derived.by(() =>
+    duplicadoCliente
+      ? buscarCandidatosDuplicado(duplicadoCliente, clientesDuplicadosBase, duplicadosDescartados)
+      : []
+  );
+  function abrirRevisarDuplicado(clienteId: number) {
+    duplicadoClienteId = clienteId;
+  }
+  function descartarDuplicado(candidateId: number) {
+    if (duplicadoClienteId == null) return;
+    const next = new Set(duplicadosDescartados);
+    next.add(parKey(duplicadoClienteId, candidateId));
+    duplicadosDescartados = next;
+    guardarDescartados();
+  }
+  async function fusionarDuplicado(sourceId: number, targetId: number, keepName: string) {
+    try {
+      await api.mergeClients([sourceId], targetId);
+      appStore.showToast(`Clientes fusionados en "${keepName}"`, 'success');
+      duplicadoClienteId = null;
+      cacheStore.invalidate('facturas');
+      cacheStore.invalidate('clientes');
+      await loadData();
+    } catch (e: any) {
+      const raw = e?.message || String(e);
+      appStore.showToast(raw.length > 500 ? raw.slice(0, 500) : raw, 'error');
+    }
+  }
 
   // ── Recurrencia de clientes ──
   type RecPeriod = '6m' | '12m' | '24m' | 'all';
@@ -2358,7 +2465,7 @@
   <div class="ent-grid">
     <div class="est-chart-container">
       <h3>Clientes por segmento de ciclo</h3>
-      <p class="rec-note">Según la mediana propia de cada cliente (los de una sola compra van a “Sin ciclo / única”).</p>
+      <p class="rec-note">Según la mediana propia de cada cliente (los de una sola compra van a “Única compra”: el ciclo se calcula recién desde la segunda compra).</p>
       <div class="chart-wrap">
         <canvas bind:this={cicloSegCanvas}></canvas>
       </div>
@@ -2385,7 +2492,9 @@
           <button class:active={cicloFiltro === 'por-vencer'} onclick={() => (cicloFiltro = 'por-vencer')}>Por vencer</button>
           <button class:active={cicloFiltro === 'vencido'} onclick={() => (cicloFiltro = 'vencido')}>Vencidos</button>
           <button class:active={cicloFiltro === 'al-dia'} onclick={() => (cicloFiltro = 'al-dia')}>Al día</button>
-          <button class:active={cicloFiltro === 'sin-ciclo'} onclick={() => (cicloFiltro = 'sin-ciclo')}>Sin ciclo</button>
+          <button class:active={cicloFiltro === 'sin-ciclo'} onclick={() => (cicloFiltro = 'sin-ciclo')}>Única compra</button>
+          <button class:active={cicloFiltro === 'tel-igual'} onclick={() => (cicloFiltro = 'tel-igual')} title="Clientes que comparten el mismo número de teléfono con otro cliente">Números iguales</button>
+          <button class:active={cicloFiltro === 'nombre-parecido'} onclick={() => (cicloFiltro = 'nombre-parecido')} title="Clientes con otro cliente de nombre parecido">Nombres parecidos</button>
         </div>
         <input
           class="fp-search"
@@ -2396,7 +2505,7 @@
         />
       </div>
     </div>
-    <p class="rec-note">Ordenados por ratio (días desde la última compra ÷ su ciclo típico): primero los más atrasados. “Ciclo global” = cliente con menos de 2 intervalos propios, se marca con su intervalo en la columna. Se excluyen {cicloData.facturasSinCliente} facturas sin cliente{#if cicloData.sinFecha > 0} y {cicloData.sinFecha} sin fecha válida{/if}; historia limitada a las últimas 20.000 facturas. El gap en curso de clientes recientes todavía no cerró, por eso pueden figurar “al día”.</p>
+    <p class="rec-note">Ordenados por ratio (días desde la última compra ÷ su ciclo típico): primero los más atrasados. El ciclo se calcula desde la segunda compra; con una sola compra el cliente queda en “Única compra”. <strong>El botón ❓ aclara dudas</strong>: abre la factura y los posibles clientes duplicados (mismo teléfono o nombre parecido) para revisar. Se excluyen {cicloData.facturasSinCliente} facturas sin cliente{#if cicloData.sinFecha > 0} y {cicloData.sinFecha} sin fecha válida{/if}; historia limitada a las últimas 20.000 facturas. El gap en curso de clientes recientes todavía no cerró, por eso pueden figurar “al día”.</p>
     {#if cicloClientesVis.length === 0}
       <div class="chart-empty">Ningún cliente coincide con el filtro.</div>
     {:else}
@@ -2411,7 +2520,14 @@
           <tbody>
             {#each cicloClientesVis.slice(0, 100) as c}
               <tr>
-                <td>{c.nombre}{#if c.tipicoFuente === 'global'} <span class="man-tag" title="Ciclo típico global: este cliente tiene menos de 2 intervalos propios">global</span>{/if}</td>
+                <td>
+                  <div class="ciclo-cliente-cell">
+                    <span>{c.nombre}</span>
+                    <button class="ciclo-dup-btn" onclick={() => abrirRevisarDuplicado(c.clienteId)} title="¿Creés que este cliente tiene una copia? Revisá" aria-label="¿Creés que este cliente tiene una copia? Revisá">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                    </button>
+                  </div>
+                </td>
                 <td><span class="ciclo-badge {c.estado}">{CICLO_ESTADO_LABEL[c.estado]}</span></td>
                 <td class="td-r">{c.comprasPeriodo}</td>
                 <td class="td-r">{formatFechaMs(c.ultima)}</td>
@@ -2429,6 +2545,18 @@
       {/if}
     {/if}
   </div>
+  {#if duplicadoCliente}
+    <RevisarDuplicadoModal
+      cliente={duplicadoCliente}
+      facturas={duplicadoFacturas}
+      candidatos={duplicadoCandidatos}
+      todos={clientesDuplicadosBase}
+      descartados={duplicadosDescartados}
+      onclose={() => (duplicadoClienteId = null)}
+      onmerge={fusionarDuplicado}
+      ondiscard={descartarDuplicado}
+    />
+  {/if}
   {/if}
   {:else}
   <!-- ── TAB FORMAS DE PAGO ── -->
@@ -2603,7 +2731,7 @@
         <li><strong>Intervalo</strong> = días entre dos compras consecutivas del mismo cliente. Para la distribución cuentan solo intervalos <strong>cerrados dentro del período</strong> elegido (6/12/24m/toda).</li>
         <li><strong>Ciclo típico global</strong>: mediana de todos esos intervalos (la mitad fue más corta). Se muestra también el promedio y el rango p10–p90.</li>
         <li><strong>Ciclo típico de cada cliente</strong>: mediana de <em>sus</em> intervalos que cerraron en el período (si está inactivo en el período, sus últimos 6 intervalos). La mediana es robusta: una pausa larguísima no le arruina el “típico” como haría un promedio.</li>
-        <li>Si un cliente tiene menos de 2 intervalos propios, su típico es el <strong>global</strong> y la tabla lo marca con la etiqueta “global”; si no hay intervalos en absoluto, queda <strong>sin ciclo</strong>.</li>
+        <li>El ciclo se calcula recién <strong>desde la segunda compra</strong>: con una sola compra el cliente queda en <strong>“Única compra”</strong>, sin ciclo ni estado de vencimiento.</li>
       </ul>
 
       <h4>3. Estado: al día, por vencer, vencido</h4>
@@ -2617,14 +2745,14 @@
 
       <h4>4. Segmentos y evolución</h4>
       <ul>
-        <li><strong>Segmento</strong> según el típico propio: semanal ≤10 días, quincenal ≤20, mensual ≤45, bimestral ≤75, trimestral+ más de 75; los de típico global o sin intervalos van a “Sin ciclo / única”.</li>
+        <li><strong>Segmento</strong> según el típico propio: semanal ≤10 días, quincenal ≤20, mensual ≤45, bimestral ≤75, trimestral+ más de 75; los de una sola compra van a “Única compra”.</li>
         <li><strong>Evolución</strong>: por cada mes, la mediana de los intervalos que <em>cerraron</em> ese mes. Si la línea sube, tus clientes están tardando más en volver.</li>
       </ul>
 
       <h4>5. Limitaciones</h4>
       <ul>
         <li>El intervalo <strong>en curso</strong> (desde la última compra hasta hoy) todavía no cerró: por eso un cliente recién comprado figura “al día” aunque, si no vuelve, después aparecerá como por vencer. Es esperable, no un error.</li>
-        <li>Clientes con muy pocas compras tienen típicos poco confiables: por eso se marca la fuente “global”.</li>
+        <li>Clientes con dos compras tienen un único intervalo como ciclo: su típico es menos confiable que el de un cliente con varios intervalos.</li>
         <li>La facturación asociada a por vencer/vencidos es la del período elegido, no una pérdida: es el volumen que esos clientes ya te compraban y hoy están demorando en repetir.</li>
       </ul>
     </div>
@@ -3086,6 +3214,9 @@
 
   /* ── Tab ciclo de compra ── */
   .ciclo-kpi-vencido { border-left: 0.214rem solid #e74c3c; }
+  .ciclo-table { font-size: 0.82rem; }
+  .ciclo-table th { padding: 0.4rem 0.5rem; font-size: 0.72rem; }
+  .ciclo-table td { padding: 0.36rem 0.5rem; }
   .ciclo-table td:first-child { width: auto; }
   .ciclo-badge {
     display: inline-flex;
@@ -3102,6 +3233,22 @@
   .ciclo-badge.por-vencer { background: color-mix(in srgb, #e67e22 16%, var(--bg-card)); color: #b25f16; }
   .ciclo-badge.vencido { background: color-mix(in srgb, #e74c3c 14%, var(--bg-card)); color: #c0392b; }
   .ciclo-badge.sin-ciclo { background: var(--bg-page); color: var(--text-muted); }
+  .ciclo-cliente-cell { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+  .ciclo-dup-btn {
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    border-radius: 50%;
+    width: 1.25rem;
+    height: 1.25rem;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: border-color 0.12s, color 0.12s, background 0.12s;
+  }
+  .ciclo-dup-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-light); }
 
   /* ── Botón y modal de metodología ── */
   .est-info-btn {

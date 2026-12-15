@@ -20,7 +20,7 @@ Abre `http://localhost:5176`.
 | --- | --- |
 | **Modales** | Entrada/salida del modal canónico, 3 tamaños, cierre por ✕ / backdrop / Esc, autoplay para juzgar el ritmo. Es el prototipo de `src/lib/components/Modal.svelte`. |
 | **Morph** | Copia del modal de stepbro tasks: el modal vuela desde el botón con scale, blur, opacidad y radio; al cerrar vuelve al origen o colapsa en una píldora. Usa el mismo contenido de “Nueva factura”. Defaults de la v2: 500 ms, blur 9 px, backdrop 260 ms. |
-| **Kanban** | Board de 3 columnas: levantar una carta (clon flotante con tilt + lift + sombra), hueco en el origen, slot en el destino y FLIP de 620 ms al soltar. Incluye “Mover una (demo)” y “Reiniciar”. |
+| **Kanban** | Copia fiel del Kanban real (`Kanban.svelte`): columnas Pedidos / En Proceso / Listo / Entregados / En espera, tarjetas de factura con cliente, domicilio, badges de entrega/urgencia, items y número. Multifunción: click para seleccionar, selección múltiple, arrastre del grupo con pila + tilt + FLIP de 620 ms, flechas ‹ › para mover la selección y “En espera” colapsable. Selector de **cantidades al multiseleccionar**: Actual, X / Y, Burbuja y Barra flotante. |
 | **Tacto** | `:active` con `scale()`, hover, foco de inputs, filas y segmented control. |
 | **Shared element** | Miniatura → lightbox con View Transitions, con toggle para comparar contra el fade actual. Es el prototipo de la Fase 2. |
 
@@ -48,12 +48,13 @@ overlay        140 ms
 lift           0.36 rem
 scale inicial  0.984
 press          0.96 en 90 ms
-morph          500 ms   blur 9px   backdrop 260 ms
+morph          500 ms   blur 0 px en la app (9 px en el lab)   backdrop 260 ms
 kanban FLIP    620 ms   tilt 6°    scale(1 + lift*.03)
 ```
 
 Salir más rápido que entrar es intencional: da sensación de respuesta. El morph de stepbro se
-acortó de ~900 ms a 500 ms y el blur de 16–32 px a 9 px para una app de gestión.
+acortó de ~900 ms a 500 ms y el blur de 16–32 px a 9 px en el lab. **En la app quedó en 0 px** por
+rendimiento (el blur animado era el costo GPU más alto).
 
 ## Referencia stepbro tasks (medida en vivo)
 
@@ -73,9 +74,19 @@ El **Morph** del lab reproduce el vuelo desde el origen con WAAPI (sin GSAP): mi
 origen y del modal, anima `translate + scale(sx, sy) + blur + radius`, y al cerrar invierte el
 camino. El backdrop usa el `linear()` muestreado de la app.
 
-El **Kanban** reproduce el drag con pointer events (sin SortableJS): clon flotante, tilt según el
-desplazamiento, lift progresivo, placeholder en el origen, slot en el destino y FLIP de las cartas
-al soltar.
+El **Kanban** reproduce el drag con pointer events (sin SortableJS) sobre las tarjetas reales de
+`Kanban.svelte`: selección múltiple (multifunción), clon flotante en pila, tilt según el
+desplazamiento, lift progresivo, columna destino resaltada y FLIP de todas las cartas al soltar.
+El orden dentro de cada columna respeta la app: Pedidos por fecha (no confirmadas al final),
+Entregados por `entregado_at` descendente, el resto por fecha; `En espera` solo acepta desde
+Listo/Entregados.
+
+### Cantidades al multiseleccionar (Kanban)
+
+- **Actual**: check ✓ en las tarjetas, contadores totales por columna y pie clásico.
+- **X / Y**: la cabecera de cada columna con selección muestra `seleccionadas/total` (ej. `2/4`); el check de la tarjeta pasa a ser el número de orden (1, 2, 3); el pie muestra chips con el desglose por columna.
+- **Burbuja**: cabecera con círculo de color + total; check ✓ en las tarjetas (sin número de orden); pie con burbuja grande del total + chips; al arrastrar, la burbuja de cantidad queda centrada sobre la tarjeta.
+- **Barra flotante**: punto de color + X/Y en la cabecera; barra fija abajo con burbuja de total, chips y deseleccionar; la pila al arrastrar muestra `N → Columna destino`.
 
 ## Cómo se promueve a la app
 
