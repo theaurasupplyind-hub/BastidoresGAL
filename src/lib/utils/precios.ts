@@ -747,6 +747,23 @@ function nearestStandard(val: number, standards: number[]): number {
 
 // ── Cálculo de precio estimado por perímetro (legacy: 5 vecinos, redondeo 1000/400) ──
 
+// Busca una referencia del pool con el mismo perímetro que la medida pedida.
+// Si existe, su precio es el que corresponde sin promediar con vecinos.
+function findExactPerimeterRef<T extends { product: Producto; dimSmall: number; dimLarge: number }>(
+  dimSmall: number, dimLarge: number, pool: T[],
+): T | null {
+  const queryPerimeter = 2 * (dimSmall + dimLarge);
+  let best: T | null = null;
+  let bestDiff = Infinity;
+  for (const pd of pool) {
+    const perim = 2 * (pd.dimSmall + pd.dimLarge);
+    if (Math.abs(perim - queryPerimeter) > 1e-9) continue;
+    const diff = Math.abs(pd.dimSmall - dimSmall) + Math.abs(pd.dimLarge - dimLarge);
+    if (diff < bestDiff) { bestDiff = diff; best = pd; }
+  }
+  return best;
+}
+
 function calcPriceByPerimeter(
   dimSmall: number, dimLarge: number,
   pool: Array<{ product: Producto; dimSmall: number; dimLarge: number }>,
@@ -756,20 +773,26 @@ function calcPriceByPerimeter(
 
   const queryPerimeter = 2 * (dimSmall + dimLarge);
 
-  const closest = [...valid]
-    .map(pd => ({
-      ...pd,
-      diff: Math.abs(2 * (pd.dimSmall + pd.dimLarge) - queryPerimeter),
-    }))
-    .sort((a, b) => a.diff - b.diff)
-    .slice(0, 5);
+  const exactPerim = findExactPerimeterRef(dimSmall, dimLarge, valid);
+  let rawPrice: number;
+  if (exactPerim) {
+    rawPrice = exactPerim.product.precio_unitario;
+  } else {
+    const closest = [...valid]
+      .map(pd => ({
+        ...pd,
+        diff: Math.abs(2 * (pd.dimSmall + pd.dimLarge) - queryPerimeter),
+      }))
+      .sort((a, b) => a.diff - b.diff)
+      .slice(0, 5);
 
-  let total = 0;
-  for (const pd of closest) {
-    total += pd.product.precio_unitario / (2 * (pd.dimSmall + pd.dimLarge));
+    let total = 0;
+    for (const pd of closest) {
+      total += pd.product.precio_unitario / (2 * (pd.dimSmall + pd.dimLarge));
+    }
+
+    rawPrice = Math.round((total / closest.length) * queryPerimeter);
   }
-
-  const rawPrice = Math.round((total / closest.length) * queryPerimeter);
 
   const remainder = rawPrice % 1000;
   if (remainder >= 400) {
@@ -849,16 +872,22 @@ export function calcPerimetroConfigurable(
   const valid = pool.filter(pd => pd.product.precio_unitario > 0);
   if (valid.length === 0) return null;
   const queryPerimeter = 2 * (dimSmall + dimLarge);
-  const k = Math.max(1, Math.min(20, params.k_vecinos ?? 5));
-  const closest = [...valid]
-    .map(pd => ({ ...pd, diff: Math.abs(2 * (pd.dimSmall + pd.dimLarge) - queryPerimeter) }))
-    .sort((a, b) => a.diff - b.diff)
-    .slice(0, k);
-  let total = 0;
-  for (const pd of closest) {
-    total += pd.product.precio_unitario / (2 * (pd.dimSmall + pd.dimLarge));
+  const exactPerim = findExactPerimeterRef(dimSmall, dimLarge, valid);
+  let rawPrice: number;
+  if (exactPerim) {
+    rawPrice = exactPerim.product.precio_unitario;
+  } else {
+    const k = Math.max(1, Math.min(20, params.k_vecinos ?? 5));
+    const closest = [...valid]
+      .map(pd => ({ ...pd, diff: Math.abs(2 * (pd.dimSmall + pd.dimLarge) - queryPerimeter) }))
+      .sort((a, b) => a.diff - b.diff)
+      .slice(0, k);
+    let total = 0;
+    for (const pd of closest) {
+      total += pd.product.precio_unitario / (2 * (pd.dimSmall + pd.dimLarge));
+    }
+    rawPrice = (total / closest.length) * queryPerimeter;
   }
-  const rawPrice = (total / closest.length) * queryPerimeter;
   return applyEstimationPost(rawPrice, Math.max(dimSmall, dimLarge), params);
 }
 
@@ -1008,7 +1037,14 @@ export function explainEstimationRule(
     if (params.minimo && price < params.minimo) { price = params.minimo; steps.push(`Mínimo: se cobra ${fmtAR(price)}`); }
     if (params.rounding) steps.push(`Redondeo a ${fmtAR(params.rounding)} = ${fmtAR(suggestion?.price ?? price)}`);
   } else {
-    steps.push(`Método por perímetro: promedia el precio por cm de perímetro de las ${params.k_vecinos ?? 5} referencias más cercanas`);
+    const exactPerim = findExactPerimeterRef(
+      dimSmall, dimLarge, pool.filter(pd => pd.product.precio_unitario > 0),
+    );
+    if (exactPerim) {
+      steps.push(`Coincide perímetro exacto con ${exactPerim.product.medida}: ${fmtAR(exactPerim.product.precio_unitario)} (no promedia vecinos)`);
+    } else {
+      steps.push(`Método por perímetro: promedia el precio por cm de perímetro de las ${params.k_vecinos ?? 5} referencias más cercanas`);
+    }
     if (params.margen_pct) steps.push(`+ Ganancia ${params.margen_pct}%`);
     const tope = params.tope_lado_mayor ?? 300;
     if (tope != null && ladoMayor > tope && params.recargo_oversize_pct) steps.push(`Pasa el tope (${ladoMayor} > ${tope} cm): +${params.recargo_oversize_pct}% → va PRIMERO`);
@@ -1047,6 +1083,92 @@ export function isOversize(dimSmall: number, dimLarge: number, tope?: number | n
   // tope 0/vacío = "sin tope": no debe convertir toda medida en oversize.
   if (tope == null || tope <= 0) return false;
   return Math.max(dimSmall, dimLarge) > tope;
+}
+
+// ── Estimación por producto/variante (misma medida, pool propio) ──
+
+function estimationGroupKey(categoria: string, variante: string): string {
+  return `${(categoria || '').trim().toUpperCase()}|${(variante || '').trim().toUpperCase()}`;
+}
+
+interface EstimationGroup {
+  categoria: string;
+  variante: string;
+  pool: EstimationPoolItem[];
+}
+
+function buildEstimationGroups(products: Producto[]): Map<string, EstimationGroup> {
+  const groups = new Map<string, EstimationGroup>();
+  for (const p of products) {
+    if (!p.precio_unitario || p.precio_unitario <= 0) continue;
+    const md = parseAxB(p.medida || '');
+    if (!md) continue;
+    const key = estimationGroupKey(p.categoria, p.variante);
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        categoria: (p.categoria || '').trim(),
+        variante: (p.variante || '').trim(),
+        pool: [],
+      };
+      groups.set(key, group);
+    }
+    group.pool.push({ product: p, dimSmall: md.s, dimLarge: md.l });
+  }
+  return groups;
+}
+
+// Reutiliza método y parámetros de la regla de estimación de esa categoría/variante.
+// Si no hay una regla específica, sirve una regla genérica de la categoría
+// (refVariante vacía). Si no hay ninguna, cae al método por perímetro por defecto.
+function resolveEstimationConfig(
+  estimationRules: EstimationRule[] | undefined,
+  categoria: string,
+  variante: string,
+): { method: EstimationRule['method']; params: ReturnType<typeof normalizeEstimationParams> } {
+  const cat = (categoria || '').trim().toUpperCase();
+  const vari = (variante || '').trim().toUpperCase();
+  const candidates = (estimationRules || [])
+    .filter(r => r.enabled && (r.refCategoria || '').trim().toUpperCase() === cat)
+    .filter(r => {
+      const rv = (r.refVariante || '').trim().toUpperCase();
+      return rv === '' || rv === vari;
+    })
+    .sort((a, b) => {
+      const aExact = (a.refVariante || '').trim() !== '' ? 0 : 1;
+      const bExact = (b.refVariante || '').trim() !== '' ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      return (a.priority ?? 0) - (b.priority ?? 0);
+    });
+  const rule = candidates[0];
+  if (rule) {
+    return {
+      method: rule.method,
+      params: normalizeEstimationParams(rule.params ?? {}),
+    };
+  }
+  return {
+    method: 'perimetro',
+    params: normalizeEstimationParams({}),
+  };
+}
+
+function estimateGroupPrice(
+  dimSmall: number,
+  dimLarge: number,
+  pool: EstimationPoolItem[],
+  estimationRules: EstimationRule[] | undefined,
+  categoria: string,
+  variante: string,
+): number | null {
+  if (pool.length === 0) return null;
+  const cfg = resolveEstimationConfig(estimationRules, categoria, variante);
+  let price: number | null = null;
+  if (cfg.method === 'area_m2') price = calcAreaM2(dimSmall, dimLarge, pool, cfg.params);
+  else if (cfg.method === 'lineal_mayor') price = calcLinealMayor(dimSmall, dimLarge, pool, cfg.params);
+  else price = calcPerimetroConfigurable(dimSmall, dimLarge, pool, cfg.params);
+  if (price == null || price <= 0) return null;
+  return price;
 }
 
 // ── Sugerencia de precio para medidas personalizadas ──
@@ -1108,41 +1230,46 @@ export function suggestPrice(query: string, products: Producto[], rules?: Pricin
 
       if (!baseProduct) continue;
 
-      let price = baseProduct.precio_unitario;
+      const applyRule = (basePrice: number): number => {
+        let price = basePrice;
 
-      if (rule.operation === 'percentage') {
-        price += Math.round(price * rule.operationValue / 100);
-      } else if (rule.operation === 'fixed') {
-        price += rule.operationValue;
-      } else if (rule.operation === 'override') {
-        price = rule.operationValue;
-      }
-
-      for (const cond of rule.conditions) {
-        let actual: number | null = null;
-        if (cond.field === 'grosor') actual = parsed.grosor;
-        else if (cond.field === 'lado_mayor') actual = Math.max(dimSmall, dimLarge);
-        else if (cond.field === 'lado_menor') actual = Math.min(dimSmall, dimLarge);
-        let met = false;
-        if (actual !== null) {
-          if (cond.operator === '>') met = actual > cond.value;
-          else if (cond.operator === '>=') met = actual >= cond.value;
-          else if (cond.operator === '<') met = actual < cond.value;
-          else if (cond.operator === '<=') met = actual <= cond.value;
-          else if (cond.operator === '==') met = actual === cond.value;
+        if (rule.operation === 'percentage') {
+          price += Math.round(price * rule.operationValue / 100);
+        } else if (rule.operation === 'fixed') {
+          price += rule.operationValue;
+        } else if (rule.operation === 'override') {
+          price = rule.operationValue;
         }
-        if (met) {
-          if (cond.adjustmentType === 'percentage') {
-            price += Math.round(price * cond.adjustmentValue / 100);
-          } else {
-            price += cond.adjustmentValue;
+
+        for (const cond of rule.conditions) {
+          let actual: number | null = null;
+          if (cond.field === 'grosor') actual = parsed.grosor;
+          else if (cond.field === 'lado_mayor') actual = Math.max(dimSmall, dimLarge);
+          else if (cond.field === 'lado_menor') actual = Math.min(dimSmall, dimLarge);
+          let met = false;
+          if (actual !== null) {
+            if (cond.operator === '>') met = actual > cond.value;
+            else if (cond.operator === '>=') met = actual >= cond.value;
+            else if (cond.operator === '<') met = actual < cond.value;
+            else if (cond.operator === '<=') met = actual <= cond.value;
+            else if (cond.operator === '==') met = actual === cond.value;
+          }
+          if (met) {
+            if (cond.adjustmentType === 'percentage') {
+              price += Math.round(price * cond.adjustmentValue / 100);
+            } else {
+              price += cond.adjustmentValue;
+            }
           }
         }
-      }
 
-      if (rule.rounding !== 0 && price > 0) {
-        price = roundPrice(price, rule.rounding);
-      }
+        if (rule.rounding !== 0 && price > 0) {
+          price = roundPrice(price, rule.rounding);
+        }
+        return price;
+      };
+
+      const price = applyRule(baseProduct.precio_unitario);
 
       result.push({
         description: rule.name,
@@ -1150,6 +1277,29 @@ export function suggestPrice(query: string, products: Producto[], rules?: Pricin
         basedOn: `${rule.name} → ${baseProduct.variante || baseProduct.categoria} ${baseProduct.medida}`,
         suggested: true,
       });
+
+      // Si no hay medida exacta para la medida redondeada (ej. 185x290 → 190x290),
+      // agregar también el precio estimado de la regla a partir del pool de su
+      // categoría/variante. Va como segunda opción, debajo de la sugerencia.
+      if (!exact) {
+        const rulePool = filterEstimationPool(products, rule.baseCategoria, rule.baseVariante, '');
+        if (rulePool.length > 0) {
+          const estimatedBase = estimateGroupPrice(
+            rds, rdl, rulePool, estimationRules, rule.baseCategoria, rule.baseVariante,
+          );
+          if (estimatedBase != null) {
+            const estimatedPrice = applyRule(estimatedBase);
+            const refLabel = `${rule.baseVariante || rule.baseCategoria} ${rds} x ${rdl}`;
+            result.push({
+              description: rule.name,
+              price: estimatedPrice,
+              basedOn: `${rule.name} → ${refLabel} (estimado)`,
+              suggested: false,
+              estimated: true,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -1238,29 +1388,77 @@ export function suggestPrice(query: string, products: Producto[], rules?: Pricin
     return a.diff - b.diff;
   });
 
-  result = [...ordered.map(v => ({
-    description: query,
-    price: v.product.precio_unitario,
-    basedOn: v.product.descripcion,
-    suggested: true,
-  })), ...result];
+  const estimationGroups = buildEstimationGroups(products);
+  const categoriesWithVariantEstimates = new Set<string>();
+  let addedVariantEstimate = false;
+  const variantSuggestions: PriceSuggestion[] = [];
 
-  const estimated = calcPriceByPerimeter(dimSmall, dimLarge, productsWithDims);
-  if (estimated !== null) {
-    const legacySug: PriceSuggestion = {
+  for (const v of ordered) {
+    variantSuggestions.push({
       description: query,
-      price: estimated,
-      suggested: false,
-      estimated: true,
-    };
-    // Si supera el tope (300 por defecto), el estimado va primero.
-    if (isOversize(dimSmall, dimLarge, 300)) result.unshift(legacySug);
-    else result.push(legacySug);
+      price: v.product.precio_unitario,
+      basedOn: v.product.descripcion,
+      suggested: true,
+    });
+
+    // Estimado por variante (segunda opción): usa el pool propio de esa
+    // categoría/variante y la medida redondeada (185x290 → 190x290).
+    // Solo se calcula si no existe esa medida exacta en la lista.
+    if (!v.exact) {
+      const group = estimationGroups.get(estimationGroupKey(v.product.categoria, v.product.variante));
+      // Grupos con una sola referencia (ej. ROLLO DE TELA) no son productos
+      // estimables por medida.
+      if (group && group.pool.length >= 2) {
+        const estimatedPrice = estimateGroupPrice(
+          roundedSmall, roundedLarge, group.pool, estimationRules, group.categoria, group.variante,
+        );
+        if (estimatedPrice != null) {
+          const catLabel = capFirst((group.categoria || '').toLowerCase());
+          const label = `${catLabel} ${roundedSmall} x ${roundedLarge} ${group.variante}`.replace(/\s+/g, ' ').trim();
+          variantSuggestions.push({
+            description: label,
+            price: estimatedPrice,
+            basedOn: label,
+            suggested: false,
+            estimated: true,
+          });
+          addedVariantEstimate = true;
+          categoriesWithVariantEstimates.add((group.categoria || '').trim().toUpperCase());
+        }
+      }
+    }
+  }
+
+  result = [...variantSuggestions, ...result];
+
+  // Fallback: si no se generó ningún estimado por variante (ej. la medida
+  // existe exacta en todas), conservar el estimado legacy por perímetro.
+  if (!addedVariantEstimate) {
+    const estimated = calcPriceByPerimeter(dimSmall, dimLarge, productsWithDims);
+    if (estimated !== null) {
+      const legacySug: PriceSuggestion = {
+        description: query,
+        price: estimated,
+        suggested: false,
+        estimated: true,
+      };
+      // Si supera el tope (300 por defecto), el estimado va primero.
+      if (isOversize(dimSmall, dimLarge, 300)) result.unshift(legacySug);
+      else result.push(legacySug);
+    }
   }
 
   // ── Estimaciones configurables (tabla estimation_rules) ──
   // Van primero si hay oversize respecto a su tope, si no al final.
-  const est = evaluateAllEstimations(query, dimSmall, dimLarge, products, estimationRules);
+  // Si ya se generaron estimados por variante para una categoría, se omite
+  // la regla genérica de esa categoría (refVariante vacía) para no duplicar
+  // ni mezclar variantes.
+  const estimationRulesForEval = (estimationRules || []).filter(er => {
+    if ((er.refVariante || '').trim()) return true;
+    const cat = (er.refCategoria || '').trim().toUpperCase();
+    return !categoriesWithVariantEstimates.has(cat);
+  });
+  const est = evaluateAllEstimations(query, dimSmall, dimLarge, products, estimationRulesForEval);
   result = [...est.first, ...result, ...est.last];
 
   if (result.length === 0) {

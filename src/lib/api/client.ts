@@ -341,6 +341,9 @@ export const api = {
   getClusterPending: (fecha = 'plan_permanente') =>
     handleResponse(request<{ factura_id: number; numero_factura: string; cliente_id: number; cliente_nombre: string; cliente_domicilio: string; cliente_piso_depto: string; lat: number; lng: number; ya_en_plan: boolean; cambio_direccion: boolean }[]>('GET', `/mapa/cluster-pending?fecha=${fecha}`, undefined, 15), []),
 
+  getMapaSinGeocodificar: () =>
+    handleResponse(request<{ id: number; nombre: string; domicilio: string }[]>('GET', '/mapa/sin-geocodificar', undefined, 15), []),
+
   getMapaDashboard: (fecha: string, todas = false, recencia_meses = 0) =>
     request<{ clientes: any[]; entregas: any[]; plan: import('$lib/types').PlanDeViaje | null }>('GET', `/mapa/dashboard?fecha=${fecha}&todas=${todas}&recencia_meses=${recencia_meses}`, undefined, 20),
 
@@ -915,6 +918,22 @@ export const api = {
   /** Proxy a OpenRouter: devuelve status/body tal cual para conservar los errores. */
   assistantChatRaw: (body: unknown) =>
     assistantRequest<any>('POST', '/assistant/chat', body, 120),
+
+  getDolarHealth: () =>
+    handleResponse(
+      request<{ status: string; mensaje?: string; ultima_fecha?: string; dias_desde_ultima?: number; ultima_fuente?: string }>(
+        'GET', '/health/dolar', undefined, 10,
+      ),
+      { status: 'warn', mensaje: 'Sin datos' },
+    ),
+
+  listStations: () =>
+    handleResponse(
+      request<{ id: number; name: string; api_key?: string; default_printer?: string | null; last_seen?: string | null; user_id?: number | null; user_name?: string | null }[]>(
+        'GET', '/stations', undefined, 10,
+      ),
+      [],
+    ),
 
   getLatestManifest: () =>
     request<{ version: string; notes: string; pub_date: string; platforms: any }>('GET', '/latest.json', undefined, 10),

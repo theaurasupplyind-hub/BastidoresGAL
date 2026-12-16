@@ -202,6 +202,21 @@ const DATASETS: DatasetDef[] = [
     load: () => cached('productos', () => api.listProductos() as Promise<unknown[]>, 30 * MINUTE),
   },
   {
+    id: 'alias_productos',
+    description: 'Alias de productos fusionados: descripción histórica asociada a un producto canónico.',
+    fields: ['alias_norm', 'producto_id', 'descripcion', 'created_at', 'updated_at'],
+    searchFields: ['alias_norm', 'descripcion', 'producto_id'],
+    load: () => api.listProductAliases() as Promise<unknown[]>,
+  },
+  {
+    id: 'fusiones_productos',
+    description: 'Historial de fusiones de productos: destino, orígenes, cantidad de alias y si se puede deshacer.',
+    fields: ['id', 'target_id', 'target_descripcion', 'sources', 'alias_count', 'created_at', 'undone_at', 'can_undo'],
+    dateField: 'created_at',
+    searchFields: ['target_descripcion', 'target_id'],
+    load: () => api.listProductMerges(200) as Promise<unknown[]>,
+  },
+  {
     id: 'precios_referencia',
     description: 'Precios de referencia por categoría, medida y variante.',
     fields: ['id', 'categoria', 'medida', 'variante', 'precio'],
@@ -342,6 +357,68 @@ const DATASETS: DatasetDef[] = [
     load: () => api.listTasks() as Promise<unknown[]>,
   },
   {
+    id: 'recordatorios',
+    description: 'Recordatorios del panel (kind=reminder): texto, hecho, fijado y quién lo asignó.',
+    fields: ['id', 'text', 'done', 'pinned', 'assigned_by', 'created_at', 'reply_count'],
+    searchFields: ['text', 'assigned_by'],
+    load: () => api.listTasks('reminder') as Promise<unknown[]>,
+  },
+  {
+    id: 'tareas_papelera',
+    description: 'Tareas eliminadas (papelera) con fecha de borrado y datos para restaurar.',
+    fields: ['id', 'text', 'done', 'pinned', 'kind', 'assigned_by', 'created_at', 'deleted_at'],
+    dateField: 'deleted_at',
+    searchFields: ['text', 'assigned_by'],
+    load: () => api.listTaskTrash() as Promise<unknown[]>,
+  },
+  {
+    id: 'imagenes_tareas',
+    description:
+      'Imágenes adjuntas a tareas y recordatorios (metadatos; no devuelve el binario). Con tarea_id incluye también las imágenes de sus respuestas.',
+    fields: ['origen', 'tarea_id', 'respuesta_id', 'imagen_id', 'created_at', 'texto_tarea'],
+    searchFields: ['origen', 'texto_tarea'],
+    load: async (f) => {
+      const tareaId = num(f, 'tarea_id');
+      const [tasks, reminders] = await Promise.all([api.listTasks('task'), api.listTasks('reminder')]);
+      const rows: Array<Record<string, unknown>> = [];
+      const pushImages = (
+        origen: string,
+        tarea: number,
+        texto: string,
+        respuestaId: number | null,
+        images: unknown,
+      ) => {
+        if (!Array.isArray(images)) return;
+        for (const raw of images) {
+          const image = raw as { id?: number; created_at?: string | null };
+          if (!image || image.id === undefined) continue;
+          rows.push({
+            origen,
+            tarea_id: tarea,
+            respuesta_id: respuestaId,
+            imagen_id: image.id,
+            created_at: image.created_at ?? null,
+            texto_tarea: texto,
+          });
+        }
+      };
+      const all = [...tasks, ...reminders].map((raw) => raw as Record<string, unknown>);
+      for (const task of all) {
+        const id = Number(task.id);
+        if (tareaId !== undefined && id !== tareaId) continue;
+        pushImages(String(task.kind ?? 'task'), id, String(task.text ?? ''), null, task.images);
+      }
+      if (tareaId !== undefined) {
+        const target = all.find((task) => Number(task.id) === tareaId);
+        const replies = await api.listTaskReplies(tareaId);
+        for (const raw of replies as Array<Record<string, unknown>>) {
+          pushImages('respuesta', tareaId, String(target?.text ?? ''), Number(raw.id), raw.images);
+        }
+      }
+      return rows;
+    },
+  },
+  {
     id: 'respuestas_tareas',
     description: 'Respuestas de una tarea (requiere tarea_id).',
     fields: ['id', 'task_id', 'text', 'done', 'assigned_by', 'created_at'],
@@ -449,6 +526,20 @@ const DATASETS: DatasetDef[] = [
     },
   },
   {
+    id: 'mapa_sin_geocodificar',
+    description: 'Clientes con domicilio pero sin coordenadas (pendientes de geocodificar).',
+    fields: ['id', 'nombre', 'domicilio'],
+    searchFields: ['nombre', 'domicilio'],
+    load: () => api.getMapaSinGeocodificar() as Promise<unknown[]>,
+  },
+  {
+    id: 'mapa_cluster_pendiente',
+    description: 'Facturas pendientes geocodificadas que no están en ningún grupo del plan de viaje (fecha opcional, default plan_permanente).',
+    fields: ['factura_id', 'numero_factura', 'cliente_id', 'cliente_nombre', 'cliente_domicilio', 'lat', 'lng', 'ya_en_plan', 'cambio_direccion'],
+    searchFields: ['numero_factura', 'cliente_nombre', 'cliente_domicilio'],
+    load: (f) => api.getClusterPending(text(f, 'fecha') || 'plan_permanente') as Promise<unknown[]>,
+  },
+  {
     id: 'recomendaciones_viaje',
     description: 'Clientes recomendados cerca de los viajes de una fecha (requiere fecha).',
     fields: ['fecha', 'grupo_id', 'cliente_id', 'distancia_km', 'cerca_de_cliente_id'],
@@ -472,6 +563,26 @@ const DATASETS: DatasetDef[] = [
     ],
     searchFields: ['contact_name', 'wa_id', 'extracted_nombre_cliente', 'matched_cliente_nombre', 'match_status'],
     load: () => api.listVoucherReviews({ status: 'all', limit: 500 }) as Promise<unknown[]>,
+  },
+  {
+    id: 'estaciones_impresion',
+    description: 'Estaciones de impresión remota activas: nombre, impresora default, usuario y última conexión.',
+    fields: ['id', 'name', 'default_printer', 'last_seen', 'user_id', 'user_name'],
+    searchFields: ['name', 'default_printer', 'user_name'],
+    load: () => api.listStations() as Promise<unknown[]>,
+  },
+  {
+    id: 'dolar_estado',
+    description: 'Estado de la serie del dólar: última fecha cargada, días desde la última y fuente.',
+    fields: ['status', 'mensaje', 'ultima_fecha', 'dias_desde_ultima', 'ultima_fuente'],
+    load: async () => [await api.getDolarHealth()],
+  },
+  {
+    id: 'actualizacion',
+    description: 'Última versión publicada de la app (manifiesto de actualización): versión, notas y fecha.',
+    fields: ['version', 'notes', 'pub_date'],
+    searchFields: ['version', 'notes'],
+    load: async () => [await api.getLatestManifest()],
   },
   {
     id: 'documentacion',
@@ -591,6 +702,63 @@ function matchesEquals(
   return normalize(value) === normalize(expected);
 }
 
+const FILTER_OPERATORS = new Set(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'contains', 'in']);
+
+function compareValues(row: Record<string, unknown>, key: string, expected: unknown): number | null {
+  const value = row[key];
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number' || typeof expected === 'number') {
+    const left = Number(value);
+    const right = Number(expected);
+    if (!Number.isFinite(left) || !Number.isFinite(right)) return null;
+    return left - right;
+  }
+  const left = String(value);
+  const right = String(expected);
+  if (!left || !right) return null;
+  return left.localeCompare(right, 'es', { numeric: true });
+}
+
+function matchesFilter(row: Record<string, unknown>, key: string, expected: unknown): boolean {
+  // Lista = IN: la fila coincide con cualquiera de los valores.
+  if (Array.isArray(expected)) {
+    return expected.some((item) => matchesFilter(row, key, item));
+  }
+  if (expected !== null && typeof expected === 'object') {
+    const op = expected as Record<string, unknown>;
+    const keys = Object.keys(op);
+    if (keys.length === 0) return true;
+    if (keys.some((name) => !FILTER_OPERATORS.has(name))) {
+      return matchesEquals(row, key, expected);
+    }
+    if ('eq' in op && !matchesEquals(row, key, op.eq)) return false;
+    if ('ne' in op && matchesEquals(row, key, op.ne)) return false;
+    if ('contains' in op) {
+      const value = row[key];
+      if (value === null || value === undefined) return false;
+      if (!normalize(value).includes(normalize(op.contains))) return false;
+    }
+    if ('in' in op) {
+      const list = Array.isArray(op.in) ? op.in : [op.in];
+      if (!list.some((item) => matchesEquals(row, key, item))) return false;
+    }
+    for (const [operator, cmp] of [
+      ['gt', 1],
+      ['gte', 1],
+      ['lt', 2],
+      ['lte', 2],
+    ] as const) {
+      if (!(operator in op)) continue;
+      const diff = compareValues(row, key, op[operator]);
+      if (diff === null) return false;
+      if (cmp === 1 && !(operator === 'gt' ? diff > 0 : diff >= 0)) return false;
+      if (cmp === 2 && !(operator === 'lt' ? diff < 0 : diff <= 0)) return false;
+    }
+    return true;
+  }
+  return matchesEquals(row, key, expected);
+}
+
 function inDateRange(row: Record<string, unknown>, key: string, desde?: string, hasta?: string): boolean {
   if (!desde && !hasta) return true;
   const raw = row[key];
@@ -673,7 +841,7 @@ export async function readDataset(options: DatasetReadOptions): Promise<DatasetR
     // En facturas el filtro `fecha` (ISO) se aplica sobre `fecha_iso`, no sobre `fecha` (D/M/AAAA).
     const key = rawKey === 'fecha' && dataset.dateField === 'fecha_iso' ? 'fecha_iso' : rawKey;
     if (!rowHasKey(rows, key)) continue;
-    rows = rows.filter((row) => matchesEquals(row, key, expected));
+    rows = rows.filter((row) => matchesFilter(row, key, expected));
   }
 
   if (options.desde || options.hasta || typeof filtros.desde === 'string' || typeof filtros.hasta === 'string') {
@@ -768,15 +936,44 @@ export async function readDataset(options: DatasetReadOptions): Promise<DatasetR
   };
 }
 
-/** Normaliza los filtros que vienen del modelo (JSON) a un objeto plano. */
+function normalizeFilterValue(value: unknown): unknown {
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const list = value
+      .filter((item) => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
+      .slice(0, 50);
+    return list.length > 0 ? list : undefined;
+  }
+  if (typeof value === 'object' && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [op, operand] of Object.entries(value as Record<string, unknown>)) {
+      if (!FILTER_OPERATORS.has(op)) continue;
+      if (op === 'in' && Array.isArray(operand)) {
+        const list = operand
+          .filter((item) => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
+          .slice(0, 50);
+        if (list.length > 0) out.in = list;
+        continue;
+      }
+      if (typeof operand === 'string' || typeof operand === 'number' || typeof operand === 'boolean') {
+        out[op] = operand;
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+  return undefined;
+}
+
+/** Normaliza los filtros que vienen del modelo (JSON) a un objeto plano con operadores. */
 export function normalizeFilters(raw: unknown): Record<string, unknown> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (value === undefined || value === null || value === '') continue;
-    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-      out[key] = value;
-    }
+    const normalized = normalizeFilterValue(value);
+    if (normalized !== undefined) out[key] = normalized;
   }
   return out;
 }

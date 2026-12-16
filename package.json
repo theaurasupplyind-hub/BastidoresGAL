@@ -1,7 +1,7 @@
 {
   "name": "galv2-tauri",
   "private": true,
-  "version": "2.6.7",
+  "version": "2.6.8",
   "type": "module",
   "scripts": {
     "dev": "vite",

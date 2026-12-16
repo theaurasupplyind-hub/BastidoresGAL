@@ -1,3 +1,4 @@
+import * as XLSX from 'xlsx';
 import { api } from '$lib/api/client';
 import { appStore } from '$lib/stores/appStore.svelte';
 import { cacheStore } from '$lib/stores/cacheStore.svelte';
@@ -6,6 +7,13 @@ import type { EstimationRule, PrecioReferencia, PricingRule, Producto } from '$l
 import { refsToProductos, smartProductSearch, suggestPrice } from '$lib/utils/precios';
 import { datasetCatalog, datasetIds, normalizeFilters, readDataset } from './datasets';
 import type { DatasetReadOptions } from './datasets';
+import {
+  getCicloCompra,
+  getEstadisticasEntregas,
+  getEstadisticasFormasPago,
+  getEstadisticasVentas,
+  getPronosticoDemanda,
+} from './estadisticas';
 import { assistant } from './store.svelte';
 import type { ToolCallView, UndoAction } from './types';
 
@@ -5341,7 +5349,7 @@ const leerDatos: ToolDef = {
       filtros: {
         type: 'object',
         description:
-          'Filtros de igualdad y búsqueda. Ej: { search, desde, hasta, cliente_id, estado_kanban, fecha, month }.',
+          'Filtros de búsqueda, igualdad y operadores. Ej: { search, desde, hasta, cliente_id, estado_kanban, fecha, month }. Un campo puede ser un valor, una lista (IN) o un objeto con { eq, ne, contains, in, gt, gte, lt, lte }, ej. { total: { gte: 100000 } } o { estado_kanban: ["PEDIDO", "LISTO"] }.',
         properties: {
           search: { type: 'string', description: 'Texto a buscar en los campos del dataset.' },
           desde: { type: 'string', description: 'Fecha inicial YYYY-MM-DD.' },
@@ -5429,6 +5437,127 @@ const leerDatos: ToolDef = {
   },
 };
 
+const leerProspecto: ToolDef = {
+  name: 'leer_prospecto',
+  description:
+    'Lee el contenido de un archivo Excel del mini-drive (pestaña Archivos junto a Notas). Pasá archivo_id (dataset prospectos) o nombre. Devuelve las celdas por hoja (hasta max_filas por hoja). Usala cuando pregunten qué contiene una planilla o por datos cargados solo en Excel.',
+  effect: 'read',
+  parameters: {
+    type: 'object',
+    properties: {
+      archivo_id: { type: 'integer', description: 'Id del archivo en el dataset prospectos.' },
+      nombre: { type: 'string', description: 'Nombre o parte del nombre del archivo si no tenés el id.' },
+      hoja: { type: 'string', description: 'Nombre de la hoja a leer (opcional; si falta, lee todas).' },
+      max_filas: { type: 'integer', description: 'Máximo de filas por hoja (1-500, default 120).' },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+  validate(raw) {
+    const obj = asObject(raw);
+    const archivoId = optionalNumber(obj, 'archivo_id');
+    if (archivoId !== undefined && (!Number.isInteger(archivoId) || archivoId <= 0)) {
+      throw new ToolInputError('"archivo_id" debe ser un id válido.');
+    }
+    const nombre = optionalText(obj, 'nombre', 200);
+    if (archivoId === undefined && !nombre) {
+      throw new ToolInputError('Pasá "archivo_id" o "nombre" del archivo.');
+    }
+    const hoja = optionalText(obj, 'hoja', 120);
+    const maxFilasRaw = optionalNumber(obj, 'max_filas');
+    const maxFilas = maxFilasRaw === undefined
+      ? 120
+      : Math.max(1, Math.min(500, Math.trunc(maxFilasRaw)));
+    return {
+      ...(archivoId !== undefined ? { archivo_id: archivoId } : {}),
+      ...(nombre ? { nombre } : {}),
+      ...(hoja ? { hoja } : {}),
+      max_filas: maxFilas,
+    };
+  },
+  async run(args) {
+    const archivoId = args.archivo_id as number | undefined;
+    const nombre = String(args.nombre ?? '').trim();
+    const files = await api.listProspectoFiles();
+    let file: (typeof files)[number] | undefined;
+    if (archivoId !== undefined) {
+      file = files.find((item) => Number(item.id) === archivoId);
+      if (!file) throw new ToolInputError(`No existe el archivo con id ${archivoId}.`);
+    } else {
+      const needle = normalizeText(nombre);
+      const tokens = needle.split(/\s+/).filter((token) => token.length >= 3);
+      const matches = files.filter((item) => {
+        const hay = normalizeText(`${item.name} ${item.original_filename}`);
+        return needle ? hay.includes(needle) || tokens.every((token) => hay.includes(token)) : false;
+      });
+      if (matches.length === 0) {
+        throw new ToolInputError(`No encontré un archivo que coincida con "${nombre}". Revisá el dataset prospectos.`);
+      }
+      if (matches.length > 1) {
+        return {
+          ambiguo: true,
+          candidatos: matches.slice(0, 10).map((item) => ({
+            id: item.id,
+            name: item.name,
+            original_filename: item.original_filename,
+          })),
+          nota: 'Hay varios archivos que coinciden. Pedí el archivo_id o un nombre más preciso.',
+        };
+      }
+      file = matches[0];
+    }
+
+    const bytes = await api.downloadProspectoBytes(file.id);
+    const workbook = XLSX.read(bytes, { type: 'array', cellDates: true });
+    const sheetNames = workbook.SheetNames ?? [];
+    const hoja = String(args.hoja ?? '').trim();
+    const selected = hoja
+      ? sheetNames.filter((name) => normalizeText(name) === normalizeText(hoja))
+      : sheetNames;
+    if (hoja && selected.length === 0) {
+      return {
+        archivo: { id: file.id, name: file.name },
+        hojas_disponibles: sheetNames,
+        nota: `No existe la hoja "${hoja}".`,
+      };
+    }
+
+    const maxFilas = Number(args.max_filas) || 120;
+    const MAX_COLS = 30;
+    const MAX_CELL = 300;
+    const cleanCell = (value: unknown): unknown => {
+      if (value === null || value === undefined) return '';
+      if (typeof value === 'number' || typeof value === 'boolean') return value;
+      const text = value instanceof Date ? value.toISOString().slice(0, 10) : String(value);
+      return text.length > MAX_CELL ? `${text.slice(0, MAX_CELL)}…` : text;
+    };
+
+    const hojas = selected.map((name) => {
+      const sheet = workbook.Sheets[name];
+      const aoa = sheet
+        ? (XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: false }) as unknown[][])
+        : [];
+      const columnas = aoa.reduce((max, row) => Math.max(max, Array.isArray(row) ? row.length : 0), 0);
+      const datos = aoa.slice(0, maxFilas).map((row) =>
+        (Array.isArray(row) ? row : []).slice(0, MAX_COLS).map(cleanCell),
+      );
+      return {
+        nombre: name,
+        filas_totales: aoa.length,
+        columnas_totales: columnas,
+        filas_devueltas: datos.length,
+        truncada: aoa.length > datos.length || columnas > MAX_COLS,
+        datos,
+      };
+    });
+
+    return {
+      archivo: { id: file.id, name: file.name, original_filename: file.original_filename, sheets_meta: file.sheets_meta },
+      hojas,
+    };
+  },
+};
+
 const registrarPedidoNoCumplido: ToolDef = {
   name: 'registrar_pedido_no_cumplido',
   description:
@@ -5494,6 +5623,233 @@ const registrarPedidoNoCumplido: ToolDef = {
 };
 
 /* ------------------------------------------------------------------ */
+/* Estadísticas (misma lógica que la pantalla de Estadísticas)         */
+/* ------------------------------------------------------------------ */
+
+function validarPeriodo(
+  value: string | undefined,
+  allowed: readonly string[],
+  key: string,
+): string | undefined {
+  if (!value) return undefined;
+  if (!allowed.includes(value)) {
+    throw new ToolInputError(`"${key}" debe ser uno de: ${allowed.join(', ')}.`);
+  }
+  return value;
+}
+
+const estadisticasVentas: ToolDef = {
+  name: 'estadisticas_ventas',
+  description:
+    'Estadísticas de ventas: ventas brutas, cantidad de ventas, ticket promedio, unidades vendidas, clientes activos, evolución mensual, top clientes, top productos (con alias de fusiones), proyección del mes actual y recurrencia de clientes. Sin fechas usa los últimos 12 meses. Usala para rankings, evolución, proyecciones de ventas y preguntas de Estadísticas › Ventas.',
+  effect: 'read',
+  parameters: {
+    type: 'object',
+    properties: {
+      desde: { type: 'string', description: 'Fecha inicial YYYY-MM-DD (opcional).' },
+      hasta: { type: 'string', description: 'Fecha final YYYY-MM-DD (opcional).' },
+      top: { type: 'integer', description: 'Cuántos clientes/productos devolver (1-50, default 10).' },
+      incluir_recurrencia: { type: 'boolean', description: 'Incluir resumen de recurrencia (default true).' },
+      recurrencia_periodo: {
+        type: 'string',
+        enum: ['6m', '12m', '24m', 'all'],
+        description: 'Período para recurrencia (default 12m).',
+      },
+      recurrencia_modo: {
+        type: 'string',
+        enum: ['ocasiones', 'facturas'],
+        description: 'Contar una compra por ocasión (día) o por factura (default ocasiones).',
+      },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+  validate(raw) {
+    const obj = asObject(raw);
+    const top = optionalNumber(obj, 'top');
+    let incluirRecurrencia = true;
+    if (obj.incluir_recurrencia !== undefined) {
+      if (typeof obj.incluir_recurrencia !== 'boolean') {
+        throw new ToolInputError('"incluir_recurrencia" debe ser true o false.');
+      }
+      incluirRecurrencia = obj.incluir_recurrencia;
+    }
+    return {
+      ...(optionalDate(obj, 'desde') ? { desde: optionalDate(obj, 'desde') } : {}),
+      ...(optionalDate(obj, 'hasta') ? { hasta: optionalDate(obj, 'hasta') } : {}),
+      ...(top !== undefined ? { top: Math.max(1, Math.min(50, Math.trunc(top))) } : {}),
+      incluir_recurrencia: incluirRecurrencia,
+      ...(validarPeriodo(optionalText(obj, 'recurrencia_periodo', 10), ['6m', '12m', '24m', 'all'], 'recurrencia_periodo')
+        ? { recurrencia_periodo: optionalText(obj, 'recurrencia_periodo', 10) }
+        : {}),
+      ...(validarPeriodo(optionalText(obj, 'recurrencia_modo', 12), ['ocasiones', 'facturas'], 'recurrencia_modo')
+        ? { recurrencia_modo: optionalText(obj, 'recurrencia_modo', 12) }
+        : {}),
+    };
+  },
+  async run(args) {
+    return getEstadisticasVentas(args as any);
+  },
+};
+
+const estadisticasEntregas: ToolDef = {
+  name: 'estadisticas_entregas',
+  description:
+    'Estadísticas de tiempos de entrega: promedio, mediana, p90, porcentaje entregado en ≤7/≤15 días y >30 días, distribución por tramos, promedio mensual, promedio por tipo de pedido y por producto, y facturas más lentas. Cohorte por fecha real de entrega. Sin fechas usa los últimos 12 meses.',
+  effect: 'read',
+  parameters: {
+    type: 'object',
+    properties: {
+      desde: { type: 'string', description: 'Fecha inicial YYYY-MM-DD (opcional).' },
+      hasta: { type: 'string', description: 'Fecha final YYYY-MM-DD (opcional).' },
+      min_facturas: { type: 'integer', description: 'Mínimo de facturas para listar un producto (default 3).' },
+      top: { type: 'integer', description: 'Cantidad de productos a devolver (1-50, default 15).' },
+      orden: {
+        type: 'string',
+        enum: ['prom', 'facturas'],
+        description: 'Ordenar productos por demora promedio (prom, default) o por cantidad de facturas.',
+      },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+  validate(raw) {
+    const obj = asObject(raw);
+    const top = optionalNumber(obj, 'top');
+    const minFacturas = optionalNumber(obj, 'min_facturas');
+    return {
+      ...(optionalDate(obj, 'desde') ? { desde: optionalDate(obj, 'desde') } : {}),
+      ...(optionalDate(obj, 'hasta') ? { hasta: optionalDate(obj, 'hasta') } : {}),
+      ...(top !== undefined ? { top: Math.max(1, Math.min(50, Math.trunc(top))) } : {}),
+      ...(minFacturas !== undefined ? { min_facturas: Math.max(1, Math.trunc(minFacturas)) } : {}),
+      ...(validarPeriodo(optionalText(obj, 'orden', 12), ['prom', 'facturas'], 'orden')
+        ? { orden: optionalText(obj, 'orden', 12) }
+        : {}),
+    };
+  },
+  async run(args) {
+    return getEstadisticasEntregas(args as any);
+  },
+};
+
+const estadisticasFormasPago: ToolDef = {
+  name: 'estadisticas_formas_pago',
+  description:
+    'Estadísticas de formas de pago: total de pagos, monto y ticket promedio, reparto por método (efectivo/transferencia/etc.) y cómo paga cada cliente (método preferido, si es mixto, total, promedio y último pago). Opcionalmente filtra por cliente, método o destino.',
+  effect: 'read',
+  parameters: {
+    type: 'object',
+    properties: {
+      periodo: { type: 'string', enum: ['12m', '24m', 'all'], description: 'Default 12m.' },
+      cliente: { type: 'string', description: 'Filtra la lista de clientes por nombre (opcional).' },
+      top: { type: 'integer', description: 'Cuántos clientes devolver (1-100, default 20).' },
+      metodo: { type: 'string', description: 'Filtrar pagos por método (ej. Efectivo, Transferencia).' },
+      destino: {
+        type: 'string',
+        enum: ['PROVIDER', 'EMPLOYEE', 'NONE'],
+        description: 'Filtrar por destino del pago (opcional).',
+      },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+  validate(raw) {
+    const obj = asObject(raw);
+    const top = optionalNumber(obj, 'top');
+    return {
+      ...(validarPeriodo(optionalText(obj, 'periodo', 10), ['12m', '24m', 'all'], 'periodo')
+        ? { periodo: optionalText(obj, 'periodo', 10) }
+        : {}),
+      ...(optionalText(obj, 'cliente', 120) ? { cliente: optionalText(obj, 'cliente', 120) } : {}),
+      ...(top !== undefined ? { top: Math.max(1, Math.min(100, Math.trunc(top))) } : {}),
+      ...(optionalText(obj, 'metodo', 60) ? { metodo: optionalText(obj, 'metodo', 60) } : {}),
+      ...(validarPeriodo(optionalText(obj, 'destino', 12), ['PROVIDER', 'EMPLOYEE', 'NONE'], 'destino')
+        ? { destino: optionalText(obj, 'destino', 12) }
+        : {}),
+    };
+  },
+  async run(args) {
+    return getEstadisticasFormasPago(args as any);
+  },
+};
+
+const pronosticoDemanda: ToolDef = {
+  name: 'pronostico_demanda',
+  description:
+    'Curva de demanda y pronóstico a 12 semanas (Holt-Winters/backtest): pedidos y unidades esperadas, variación vs últimas 12 semanas, pico, demanda por tipo de pedido, semana a semana con banda de incertidumbre y productos que más se van a mover. Es una estimación estadística: la tool devuelve el aviso.',
+  effect: 'read',
+  parameters: {
+    type: 'object',
+    properties: {
+      ventana: {
+        type: 'string',
+        enum: ['6m', '12m', '24m', 'all'],
+        description: 'Cuánto historial semanal devolver (default 12m). El pronóstico siempre es a 12 semanas.',
+      },
+      top: { type: 'integer', description: 'Cuántos productos devolver (1-50, default 15).' },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+  validate(raw) {
+    const obj = asObject(raw);
+    const top = optionalNumber(obj, 'top');
+    return {
+      ...(validarPeriodo(optionalText(obj, 'ventana', 10), ['6m', '12m', '24m', 'all'], 'ventana')
+        ? { ventana: optionalText(obj, 'ventana', 10) }
+        : {}),
+      ...(top !== undefined ? { top: Math.max(1, Math.min(50, Math.trunc(top))) } : {}),
+    };
+  },
+  async run(args) {
+    return getPronosticoDemanda(args as any);
+  },
+};
+
+const cicloCompraClientes: ToolDef = {
+  name: 'ciclo_compra_clientes',
+  description:
+    'Ciclo de compra de clientes: intervalo típico entre compras (mediana propia o global), distribución de intervalos, segmentos (semanal/quincenal/mensual/…), evolución mensual y clientes por estado (al día, por vencer, vencido, sin ciclo) con días desde la última compra y próxima compra esperada. Ideal para “quién está por volver a comprar” o “clientes vencidos”.',
+  effect: 'read',
+  parameters: {
+    type: 'object',
+    properties: {
+      periodo: { type: 'string', enum: ['6m', '12m', '24m', 'all'], description: 'Default 12m.' },
+      estado: {
+        type: 'string',
+        enum: ['todos', 'al-dia', 'por-vencer', 'vencido', 'sin-ciclo'],
+        description: 'Filtrar clientes por estado (default todos).',
+      },
+      cliente: { type: 'string', description: 'Filtrar clientes por nombre (opcional).' },
+      top: { type: 'integer', description: 'Cuántos clientes devolver (1-100, default 20).' },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+  validate(raw) {
+    const obj = asObject(raw);
+    const top = optionalNumber(obj, 'top');
+    return {
+      ...(validarPeriodo(optionalText(obj, 'periodo', 10), ['6m', '12m', '24m', 'all'], 'periodo')
+        ? { periodo: optionalText(obj, 'periodo', 10) }
+        : {}),
+      ...(validarPeriodo(
+        optionalText(obj, 'estado', 16),
+        ['todos', 'al-dia', 'por-vencer', 'vencido', 'sin-ciclo'],
+        'estado',
+      )
+        ? { estado: optionalText(obj, 'estado', 16) }
+        : {}),
+      ...(optionalText(obj, 'cliente', 120) ? { cliente: optionalText(obj, 'cliente', 120) } : {}),
+      ...(top !== undefined ? { top: Math.max(1, Math.min(100, Math.trunc(top))) } : {}),
+    };
+  },
+  async run(args) {
+    return getCicloCompra(args as any);
+  },
+};
+
+/* ------------------------------------------------------------------ */
 /* Registro                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -5509,8 +5865,14 @@ export const TOOLS: ToolDef[] = [
   listarDeudores,
   listarPagosFacturas,
   analizarComprobante,
+  estadisticasVentas,
+  estadisticasEntregas,
+  estadisticasFormasPago,
+  pronosticoDemanda,
+  cicloCompraClientes,
   catalogoDatos,
   leerDatos,
+  leerProspecto,
   registrarPedidoNoCumplido,
   resumenGastos,
   listarGastos,

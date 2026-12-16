@@ -1,4 +1,8 @@
 export const CHANGELOG: Record<string, string> = {
+  '2.6.8': `Asistente interno: más lectura de todo el sistema — nuevos datasets para recordatorios, papelera de tareas, imágenes de tareas, alias y fusiones de productos, clientes sin geocodificar, pendientes de cluster del mapa, estaciones de impresión, estado del dólar y actualización de la app; filtros con listas (IN) y operadores (eq, ne, contains, gt, gte, lt, lte).
+Asistente interno: nueva tool leer_prospecto para leer el contenido de las planillas Excel del mini-drive (Archivos).
+Asistente interno: nuevas tools de estadísticas que reutilizan los mismos cálculos de la pantalla — ventas y recurrencia, tiempos de entrega, formas de pago, pronóstico de demanda a 12 semanas y ciclo de compra de clientes.
+Precios: cálculo por perímetro con referencia exacta cuando existe la misma medida, estimaciones configurables y explicación de reglas más clara.`,
   '2.6.7': `Panel: el visor de imágenes de tareas ya carga siempre — al cerrar o cambiar de imagen ya no se liberan las URLs cacheadas que usan las miniaturas, así que la segunda apertura y siguientes se ven igual que la primera.
 Estadísticas · Ciclo de compra: los clientes con una sola compra quedan en "Única compra" sin ciclo; el ciclo típico se calcula recién desde la segunda compra (los de única compra ya no se mezclan en por vencer/vencidos con el ciclo global).
 Estadísticas · Ciclo de compra: detección de posibles clientes duplicados por mismo teléfono o nombre parecido; botón ❓ en cada cliente que abre la factura en vista estática de solo lectura junto a los candidatos, con buscador para encontrar otro cliente, opción de fusionar conservando el nombre elegido o marcar "No es duplicado"; filtros "Números iguales" y "Nombres parecidos".
