@@ -937,4 +937,14 @@ export const api = {
 
   getLatestManifest: () =>
     request<{ version: string; notes: string; pub_date: string; platforms: any }>('GET', '/latest.json', undefined, 10),
+
+  // ---- Seguimiento en vivo de entregas ----
+  getTrackingViajesActivos: () =>
+    handleResponse(request<any[]>('GET', '/tracking/viajes/activos', undefined, 10), []),
+
+  getTrackingViaje: (id: number) =>
+    request<any>('GET', `/tracking/viajes/${id}`),
+
+  finalizarTrackingViaje: (id: number) =>
+    request<{ status: string }>('POST', `/tracking/viajes/${id}/finalizar`, undefined, 10),
 };

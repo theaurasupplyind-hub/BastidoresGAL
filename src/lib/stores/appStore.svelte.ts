@@ -1,6 +1,6 @@
 import type { TabId } from '$lib/types';
 
-let _currentUser = $state<{ user_id: number; user_name: string } | null>(null);
+let _currentUser = $state<{ user_id: number; user_name: string; telefono?: string } | null>(null);
 let _currentTab = $state<TabId>('kanban');
 let _isLoading = $state(false);
 let _toast = $state<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);

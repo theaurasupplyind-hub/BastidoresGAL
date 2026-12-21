@@ -236,16 +236,17 @@ export function sugerirProductosSimilares(
 // ── Clasificación por tipo de pedido (híbrido B+A) ──
 // B = variante detectada (quitando medida + categoría, como Facturación)
 // A = fallback por palabras clave sobre el texto completo.
-// Orden de prioridad: rollo > pintura > sin tela > entelado > bastidor suelto > otros.
+// Orden de prioridad: rollo > pintura > tapacanto > sin tela > entelado > bastidor suelto > otros.
 
-export type TipoPedido = 'entelado' | 'sin_tela' | 'pintura' | 'rollo' | 'otros';
+export type TipoPedido = 'entelado' | 'sin_tela' | 'pintura' | 'rollo' | 'tapacanto' | 'otros';
 
 export const TIPOS_PEDIDO: { key: TipoPedido; label: string; hint: string }[] = [
   { key: 'entelado', label: 'Bastidor entelado', hint: 'Lienzo, lona, doble o bastidor sin variante (default)' },
   { key: 'sin_tela', label: 'Bastidor sin tela', hint: 'Sin tela / sintela' },
   { key: 'pintura', label: 'Pinturas', hint: 'Pintura / pinturas' },
   { key: 'rollo', label: 'Rollo de tela', hint: 'Rollo (no pasa por producción)' },
-  { key: 'otros', label: 'Otros', hint: 'Tapacanto, acrílico, marcos… (revisar)' },
+  { key: 'tapacanto', label: 'Tapacanto', hint: 'Tapacanto / tapacantos' },
+  { key: 'otros', label: 'Otros', hint: 'Acrílico, marcos… (revisar)' },
 ];
 
 function normTipo(s: string | null | undefined): string {
@@ -271,6 +272,7 @@ export function clasificarTipoPedido(desc: string | null | undefined): TipoPedid
   if (!t) return 'otros';
   if (t.includes('rollo')) return 'rollo';
   if (t.includes('pintura')) return 'pintura';
+  if (t.includes('tapacanto')) return 'tapacanto';
   // B: variante limpia primero
   const v = extraerVariante(t);
   const hay = (re: RegExp) => re.test(v) || re.test(t);

@@ -1,5 +1,24 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
+  import '$lib/styles/stats.css';
+  import AnimatedNumber from '$lib/components/stats/AnimatedNumber.svelte';
+  import BarChart from '$lib/components/stats/BarChart.svelte';
+  import BarList from '$lib/components/stats/BarList.svelte';
+  import DonutRing from '$lib/components/stats/DonutRing.svelte';
+  import HeroPanel from '$lib/components/stats/HeroPanel.svelte';
+  import LineChart from '$lib/components/stats/LineChart.svelte';
+  import MultiLineChart from '$lib/components/stats/MultiLineChart.svelte';
+  import SectionPanel from '$lib/components/stats/SectionPanel.svelte';
+  import Sparkline from '$lib/components/stats/Sparkline.svelte';
+  import StatCard from '$lib/components/stats/StatCard.svelte';
+  import TrendPill from '$lib/components/stats/TrendPill.svelte';
+  import WeekStrip from '$lib/components/stats/WeekStrip.svelte';
+  import {
+    addDays as sAddDays, dayKey as sDayKey, diffDays as sDiffDays, endOfDay as sEndOfDay,
+    fmtDateNumeric, fmtDateLong, fmtDayShort, fmtDays, fmtDec, fmtInt, fmtMoney, fmtMoneyCompact,
+    fmtMonthShort, fmtPct, fmtRange, fmtSignedPct, media as sMedia, norm as sNorm, parseDayKey,
+    pctChange, startOfDay as sStartOfDay,
+  } from '$lib/components/stats/format';
   import { api } from '$lib/api/client';
   import { cacheStore } from '$lib/stores/cacheStore.svelte';
   import { facturasActivas, diasDemoraEntrega, diaEntregaFactura, mediana, percentil, clasificarTipoPedido, baseAgrupada, TIPOS_PEDIDO, construirMapaAlias, resolverProducto, esItemProducto } from '$lib/utils/facturas';
@@ -188,7 +207,7 @@
   let demandaProdChart: Chart | null = null;
   const DEMANDA_PROD_COLORES = ['#4361ee', '#e67e22', '#27ae60', '#8e44ad', '#d35400', '#16a085', '#c0392b', '#2e86c1', '#7d3c98', '#b7950b'];
   const DEMANDA_TIPO_COLORES: Record<string, string> = {
-    entelado: '#4361ee', sin_tela: '#e67e22', pintura: '#8e44ad', rollo: '#27ae60', otros: '#95a5a6',
+    entelado: '#4361ee', sin_tela: '#e67e22', pintura: '#8e44ad', rollo: '#27ae60', tapacanto: '#d81b60', otros: '#95a5a6',
   };
 
   // ── Ciclo de compra (tab Ciclo) ──
@@ -902,7 +921,7 @@
     prods.sort((a, b) => entregasSort === 'prom' ? b.prom - a.prom : b.facturas - a.facturas);
     entregasProductos = prods.slice(0, 50);
 
-    // Promedio por tipo (orden fijo: entelado, sin tela, pintura, rollo, otros)
+    // Promedio por tipo (orden fijo: entelado, sin tela, pintura, rollo, tapacanto, otros)
     entregasTipos = TIPOS_PEDIDO.map(t => {
       const g = tMap.get(t.key);
       if (!g || g.facturas.size === 0) {
@@ -1654,897 +1673,1266 @@
     endDate = d.end;
     loadData();
   });
+
+  // ═══════════════════════════════════════════════════════════════════════
+  //  Capa de presentación rediseñada (hero + resumen + tablas plegables)
+  // ═══════════════════════════════════════════════════════════════════════
+  let entSearch = $state('');
+  let demSearch = $state('');
+
+  type AccionPlan = 'mas' | 'normal' | 'menos';
+  const TIPO_COLOR: Record<string, string> = {
+    entelado: '#2563eb', sin_tela: '#e67e22', pintura: '#7c3aed', rollo: '#16a34a', tapacanto: '#d81b60', otros: '#94a3b8',
+  };
+  const TIPO_COLORS_LIST = ['#2563eb', '#0d9488', '#16a34a', '#d97706', '#ea580c', '#dc2626'];
+  const ACCION_LABEL: Record<AccionPlan, string> = { mas: 'Producir más', normal: 'Ritmo normal', menos: 'No conviene' };
+  const ACCION_COLOR: Record<AccionPlan, string> = { mas: 'var(--st-green)', normal: 'var(--st-blue)', menos: 'var(--st-red)' };
+  const VENTANA_LABEL: Record<string, string> = { '6m': '6 meses', '12m': '12 meses', '24m': '24 meses', all: 'toda la historia' };
+
+  function unidadesDeFactura(f: Factura): number {
+    return (f.items || []).filter(esItemProducto).reduce((s, it) => s + (it.cantidad || 0), 0);
+  }
+  function inicioSemana(d: Date): Date {
+    const c = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const off = (c.getDay() + 6) % 7;
+    c.setDate(c.getDate() - off);
+    return c;
+  }
+  function rangoActual(): { s: Date; e: Date; prevS: Date; prevE: Date; dias: number } {
+    const s = parseDate(startDate); s.setHours(0, 0, 0, 0);
+    const e = parseDate(endDate); e.setHours(23, 59, 59, 999);
+    const dias = Math.max(1, Math.round((e.getTime() - s.getTime()) / 86400000) + 1);
+    return { s, e, prevS: new Date(s.getTime() - dias * 86400000), prevE: new Date(s.getTime() - 1), dias };
+  }
+  function deltaDe(cur: number, prev: number | null | undefined, hasPrev: boolean): number | null {
+    return hasPrev ? pctChange(cur, prev) : null;
+  }
+
+  // ── Ventas ──────────────────────────────────────────────────────────────
+  let ventasView = $derived.by(() => {
+    const { s, e, prevS, prevE, dias } = rangoActual();
+    const cur = facturas.filter(f => { const d = parseDate(f.fecha); return d >= s && d <= e; });
+    const prev = facturas.filter(f => { const d = parseDate(f.fecha); return d >= prevS && d <= prevE; });
+    const agg = (arr: Factura[]) => {
+      const total = arr.reduce((x, f) => x + (f.total || 0), 0);
+      const unidades = arr.reduce((x, f) => x + unidadesDeFactura(f), 0);
+      const clientes = new Set(arr.map(f => f.cliente_id).filter((x): x is number => x != null)).size;
+      return { total, cantidad: arr.length, unidades, clientes, ticket: arr.length ? total / arr.length : 0 };
+    };
+    const a = agg(cur);
+    const b = agg(prev);
+    const hasPrev = prev.length > 0;
+
+    const bucketsMap = new Map<string, { label: string; sortKey: number; total: number; count: number; unidades: number }>();
+    for (const f of cur) {
+      const d = parseDate(f.fecha);
+      let label = '';
+      let sortKey = 0;
+      if (viewType === 'Diario') {
+        const x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+        label = `${x.getDate()}/${x.getMonth() + 1}`;
+        sortKey = x.getTime();
+      } else if (viewType === 'Semanal') {
+        const x = inicioSemana(d);
+        label = `Sem ${fmtDayShort(x)}`;
+        sortKey = x.getTime();
+      } else if (viewType === 'Mensual') {
+        const x = new Date(d.getFullYear(), d.getMonth(), 1);
+        label = fmtMonthShort(x);
+        sortKey = x.getTime();
+      } else {
+        sortKey = new Date(d.getFullYear(), 0, 1).getTime();
+        label = String(d.getFullYear());
+      }
+      const key = `${label}|${sortKey}`;
+      const g = bucketsMap.get(key) || { label, sortKey, total: 0, count: 0, unidades: 0 };
+      g.total += f.total || 0;
+      g.count += 1;
+      g.unidades += unidadesDeFactura(f);
+      bucketsMap.set(key, g);
+    }
+    const buckets = [...bucketsMap.values()]
+      .sort((x, y) => x.sortKey - y.sortKey)
+      .map(x => ({ ...x, ticket: x.count ? x.total / x.count : 0 }));
+    const mejorBucket = buckets.reduce<(typeof buckets)[number] | null>((best, x) => (x.total > (best?.total ?? -1) ? x : best), null);
+
+    const cMap = new Map<string, { nombre: string; total: number; unidades: number; facturas: number }>();
+    for (const f of cur) {
+      const name = f.cliente_nombre || 'Desconocido';
+      const g = cMap.get(name) || { nombre: name, total: 0, unidades: 0, facturas: 0 };
+      g.total += f.total || 0;
+      g.unidades += unidadesDeFactura(f);
+      g.facturas += 1;
+      cMap.set(name, g);
+    }
+    const topClientes = [...cMap.values()].sort((x, y) => y.total - x.total);
+
+    const pMap = new Map<string, { producto: string; total: number; unidades: number; color: string; participacion: number }>();
+    for (const f of cur) {
+      for (const it of (f.items || [])) {
+        if (!esItemProducto(it)) continue;
+        const r = resolverProducto(it.descripcion, aliasMap);
+        const tipo = clasificarTipoPedido(it.descripcion);
+        const g = pMap.get(r.key) || { producto: r.descripcion, total: 0, unidades: 0, color: TIPO_COLOR[tipo] || '#2563eb', participacion: 0 };
+        g.total += it.total || 0;
+        g.unidades += it.cantidad || 0;
+        pMap.set(r.key, g);
+      }
+    }
+    const topProductos = [...pMap.values()].sort((x, y) => y.total - x.total);
+    for (const p of topProductos) p.participacion = a.total > 0 ? (p.total / a.total) * 100 : 0;
+
+    return {
+      a, b, dias, buckets, mejorBucket, topClientes, topProductos,
+      sinDatos: cur.length === 0,
+      prevTotal: hasPrev ? b.total : null,
+      deltaTotal: deltaDe(a.total, b.total, hasPrev),
+      deltaCantidad: deltaDe(a.cantidad, b.cantidad, hasPrev),
+      deltaTicket: deltaDe(a.ticket, b.ticket, hasPrev),
+      deltaUnidades: deltaDe(a.unidades, b.unidades, hasPrev),
+      deltaClientes: deltaDe(a.clientes, b.clientes, hasPrev),
+    };
+  });
+
+  // ── Entregas ────────────────────────────────────────────────────────────
+  let entregasPrev = $derived.by(() => {
+    const base = entregasCache.length ? entregasCache : facturas;
+    if (!base.length) return null;
+    const { prevS, prevE } = rangoActual();
+    const s = sStartOfDay(prevS);
+    const e = sEndOfDay(prevE);
+    const vals: number[] = [];
+    for (const f of base) {
+      if ((f.estado_entrega || 'PENDIENTE') !== 'ENTREGADO') continue;
+      const dEnt = diaEntregaFactura(f);
+      if (!dEnt || dEnt < s || dEnt > e) continue;
+      const d = diasDemoraEntrega(f);
+      if (d != null) vals.push(d);
+    }
+    if (!vals.length) return null;
+    const le7 = vals.filter(v => v <= 7).length;
+    return { n: vals.length, prom: vals.reduce((x, y) => x + y, 0) / vals.length, pctLe7: (le7 / vals.length) * 100 };
+  });
+  let entregasProductosVis = $derived.by(() => {
+    const q = sNorm(entSearch);
+    return entregasProductos.filter(p => !q || sNorm(p.display).includes(q));
+  });
+  let entregasDonut = $derived(
+    entregasBuckets.map((b, i) => ({ label: b.label, value: b.n, color: TIPO_COLORS_LIST[i % TIPO_COLORS_LIST.length] })),
+  );
+
+  // ── Formas de pago ──────────────────────────────────────────────────────
+  function metodoColor(name: string): string {
+    const n = name.toLowerCase();
+    if (n.includes('efect')) return '#16a34a';
+    if (n.includes('transf')) return '#2563eb';
+    return '#7c3aed';
+  }
+  let pagosMetodos = $derived(
+    metodosPeriodo.map(m => ({
+      key: m.metodo, label: m.metodo, value: m.count, count: m.count, total: m.total,
+      pct: m.pctCount, pctMonto: m.pctTotal, color: metodoColor(m.metodo),
+    })),
+  );
+  let pagosBuckets = $derived.by(() => {
+    const map = new Map<string, { label: string; sortKey: string; total: number; count: number }>();
+    for (const p of pagosPeriodo) {
+      const d = parseDate(p.date);
+      if (isNaN(d.getTime())) continue;
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const g = map.get(key) || { label: `${monthName(d)} ${String(d.getFullYear()).slice(-2)}`, sortKey: key, total: 0, count: 0 };
+      g.total += Number(p.amount) || 0;
+      g.count += 1;
+      map.set(key, g);
+    }
+    return [...map.values()].sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+  });
+  let pagosPrev = $derived.by(() => {
+    if (pagoPeriodo === 'all' || !pagosCache.length) return null;
+    const months = pagoPeriodo === '12m' ? 12 : 24;
+    const now = new Date();
+    const curStart = new Date(now.getFullYear(), now.getMonth() - months, now.getDate());
+    const prevStart = new Date(now.getFullYear(), now.getMonth() - months * 2, now.getDate());
+    const csKey = dateKey(toLocalDateStr(curStart));
+    const psKey = dateKey(toLocalDateStr(prevStart));
+    const arr = pagosCache.filter(p => { const k = dateKey(p.date); return k >= psKey && k < csKey; });
+    if (!arr.length) return null;
+    return {
+      total: arr.reduce((s, p) => s + (Number(p.amount) || 0), 0),
+      count: arr.length,
+      clientes: new Set(arr.map(p => normalizeTexto(p.extra_client_name || 'Desconocido'))).size,
+    };
+  });
+  let pagosDeltas = $derived({
+    total: pagosPrev ? pctChange(pagosTotalesPeriodo, pagosPrev.total) : null,
+    count: pagosPrev ? pctChange(pagosPeriodo.length, pagosPrev.count) : null,
+    clientes: pagosPrev ? pctChange(pagosClientesPeriodo, pagosPrev.clientes) : null,
+    promedio: pagosPrev ? pctChange(pagosPromedioPeriodo, pagosPrev.count ? pagosPrev.total / pagosPrev.count : 0) : null,
+  });
+  let pagosPrincipal = $derived(pagosMetodos[0] ?? null);
+
+  // ── Demanda ─────────────────────────────────────────────────────────────
+  type PlanWeek = DemandaData['fcWeeks'][number] & { accion: AccionPlan };
+  type TipoSerieView = { key: TipoPedido; label: string; color: string; hist: number[]; fc: number[]; hist4: number; fc4: number; fc12: number; pct12: number };
+  type ProdSerieView = {
+    producto: string; color: string; hist: number[]; fc: number[]; hist4: number; fc4: number; fc12: number;
+    pct12: number; deltaPct: number | null; categoria: string; unidadesHist12: number;
+  };
+  let demandaView = $derived.by(() => {
+    const dd = demandaData;
+    if (!dd) return null;
+    const hist = demandaHistVisible();
+    const fc = dd.fcWeeks;
+    const histN = hist.length;
+    const fcN = fc.length;
+    const labels = [...hist.map(w => w.label), ...fc.map(w => w.label)];
+    const histPed: (number | null)[] = [...hist.map(w => w.pedidos), ...new Array(fcN).fill(null)];
+    const fcPed: (number | null)[] = [
+      ...new Array(Math.max(0, histN - 1)).fill(null),
+      ...(histN > 0 ? [hist[histN - 1].pedidos] : []),
+      ...fc.map(w => w.pedidos),
+    ];
+    const bandLow: (number | null)[] = [...new Array(histN).fill(null), ...fc.map(w => w.pedidosLow)];
+    const bandHigh: (number | null)[] = [...new Array(histN).fill(null), ...fc.map(w => w.pedidosHigh)];
+
+    const plan: PlanWeek[] = fc.map(w => ({ ...w, accion: 'normal' as AccionPlan }));
+    const totalUnidades = plan.reduce((s, w) => s + w.unidades, 0);
+    const promU = totalUnidades / Math.max(1, plan.length);
+    const maxU = Math.max(...plan.map(w => w.unidades), 0);
+    if (totalUnidades > 0) {
+      const orden = [...plan.keys()].sort((a, b) => plan[b].unidades - plan[a].unidades);
+      const nMarcar = Math.min(3, Math.floor(plan.length / 2));
+      for (let k = 0; k < nMarcar; k++) {
+        const alto = orden[k];
+        const bajo = orden[orden.length - 1 - k];
+        if (alto !== bajo && plan[alto].unidades > 0) plan[alto].accion = 'mas';
+        if (alto !== bajo && plan[bajo].unidades > 0) plan[bajo].accion = 'menos';
+      }
+    }
+    const semanasMas = plan.filter(w => w.accion === 'mas').sort((a, b) => b.unidades - a.unidades);
+    const semanasMenos = plan.filter(w => w.accion === 'menos').sort((a, b) => a.key.localeCompare(b.key));
+
+    const tiposBase: TipoSerieView[] = TIPOS_PEDIDO.map(t => {
+      const histS = hist.map(w => w.porTipo[t.key] || 0);
+      const fcS = fc.map(w => w.porTipo[t.key] || 0);
+      return {
+        key: t.key, label: t.label, color: DEMANDA_TIPO_COLORES[t.key] || '#94a3b8',
+        hist: histS, fc: fcS,
+        hist4: histS.slice(-4).reduce((s, v) => s + v, 0),
+        fc4: fcS.slice(0, 4).reduce((s, v) => s + v, 0),
+        fc12: fcS.reduce((s, v) => s + v, 0),
+        pct12: 0,
+      };
+    });
+    const totalTipo12 = tiposBase.reduce((s, t) => s + t.fc12, 0);
+    for (const t of tiposBase) t.pct12 = totalTipo12 > 0 ? (t.fc12 / totalTipo12) * 100 : 0;
+    const tiposSeries = [...tiposBase].sort((a, b) => b.fc12 - a.fc12);
+    const totalTipos4 = tiposSeries.reduce((s, t) => s + t.fc4, 0);
+    const tipos4 = tiposSeries.filter(t => t.fc4 > 0).map(t => ({
+      key: t.key, label: t.label, color: t.color, unidades: t.fc4, pct: totalTipos4 > 0 ? (t.fc4 / totalTipos4) * 100 : 0,
+    }));
+
+    const offset = Math.max(0, dd.histWeeks.length - histN);
+    const topProductosSeries: ProdSerieView[] = dd.productos.slice(0, 10).map((p, i) => {
+      const histP = p.hist.slice(offset);
+      const fc4 = p.fc.slice(0, 4).reduce((s, v) => s + v, 0);
+      return {
+        producto: p.producto,
+        color: DEMANDA_PROD_COLORES[i % DEMANDA_PROD_COLORES.length],
+        hist: histP, fc: p.fc,
+        hist4: histP.slice(-4).reduce((s, v) => s + v, 0),
+        fc4, fc12: p.forecast12, pct12: p.participacionPct, deltaPct: p.deltaPct,
+        categoria: clasificarTipoPedido(p.producto),
+        unidadesHist12: p.unidadesHist12,
+      };
+    });
+
+    const allProductos = dd.productos.map((p, i) => ({
+      producto: p.producto,
+      color: DEMANDA_PROD_COLORES[i % DEMANDA_PROD_COLORES.length],
+      forecast12: p.forecast12,
+      participacion: p.participacionPct,
+      deltaPct: p.deltaPct,
+      unidadesPeriodo: p.unidadesHist12,
+      categoria: clasificarTipoPedido(p.producto),
+    }));
+    const q = sNorm(demSearch);
+    const productosFiltrados = allProductos.filter(p => !q || sNorm(p.producto).includes(q));
+    const topProductos = allProductos.slice(0, 2);
+
+    return {
+      dd, hist, fc, histN, labels, histPed, fcPed, bandLow, bandHigh,
+      plan, promU, maxU, totalUnidades, semanasMas, semanasMenos,
+      tiposSeries, tipos4, totalTipos4, topProductosSeries, allProductos, productosFiltrados, topProductos,
+      errorPct: dd.mapePedidos,
+      sinDatos: dd.semanasHist === 0 || fcN === 0,
+    };
+  });
+
+  // ── Ciclo de compra ─────────────────────────────────────────────────────
+  const CICLO_ESTADO_COLOR: Record<string, string> = {
+    'al-dia': '#16a34a', 'por-vencer': '#d97706', vencido: '#dc2626', 'sin-ciclo': '#94a3b8',
+  };
+  let cicloView = $derived.by(() => {
+    const d = cicloData;
+    const segmentos = d.segmentos.map((s, i) => ({
+      label: s.label, value: s.clientes, color: TIPO_COLORS_LIST[i % TIPO_COLORS_LIST.length],
+    }));
+    const counts: Record<string, number> = { todos: d.clientes.length };
+    for (const c of d.clientes) counts[c.estado] = (counts[c.estado] || 0) + 1;
+    const buckets = d.buckets.map((b, i) => ({ ...b, color: TIPO_COLORS_LIST[i % TIPO_COLORS_LIST.length] }));
+    return { d, segmentos, counts, buckets };
+  });
+  function progresoCiclo(c: { ratio: number | null }): number {
+    if (c.ratio == null) return 0;
+    return Math.max(5, Math.min(100, (c.ratio / 1.5) * 100));
+  }
+  function fmtDias(n: number | null, dec = 1): string {
+    return fmtDays(n, dec);
+  }
+  function pctDe(v: number, total: number): number {
+    return total > 0 ? (v / total) * 100 : 0;
+  }
+  function etiquetaVentas(): string {
+    if (viewType === 'Diario') return 'por día';
+    if (viewType === 'Semanal') return 'por semana';
+    if (viewType === 'Mensual') return 'por mes';
+    return 'por año';
+  }
+  function valorSubgrupo(key: string, auto: TipoPedido): string {
+    return (tiposOverrides[key] as string | undefined) ?? auto;
+  }
+  function cambiarSubgrupo(key: string, value: string, auto: TipoPedido) {
+    moverSubgrupo(key, value, auto);
+  }
+  function fmtMontoEje(n: number): string {
+    return fmtMoneyCompact(n);
+  }
+  function fmtFechaInput(s: string): string {
+    const d = parseDate(s);
+    return isNaN(d.getTime()) ? '—' : fmtDateLong(d);
+  }
+
 </script>
 
-<div class="estadisticas">
-  {#if activeTab !== 'formas-pago' && activeTab !== 'demanda' && activeTab !== 'ciclo'}
-  <div class="est-toolbar">
-    <div class="preset-row">
-      <button class="preset-btn" onclick={() => setPreset('7days')} class:preset-active={rangeDays === 7}>7d</button>
-      <button class="preset-btn" onclick={() => setPreset('month')} class:preset-active={rangeDays >= 28 && rangeDays <= 31}>Mes</button>
-      <button class="preset-btn" onclick={() => setPreset('3months')} class:preset-active={rangeDays >= 85 && rangeDays <= 95}>3 meses</button>
-      <button class="preset-btn" onclick={() => setPreset('year')} class:preset-active={rangeDays >= 360}>Año</button>
-    </div>
-    <div class="filter-group">
-      <input type="date" bind:value={startDate} aria-label="Desde" />
-    </div>
-    <div class="filter-group">
-      <input type="date" bind:value={endDate} aria-label="Hasta" />
-    </div>
-    <div class="filter-group">
-      <select bind:value={viewType}>
-        <option value="Diario">Diario</option>
-        <option value="Semanal">Semanal</option>
-        <option value="Mensual">Mensual</option>
-        <option value="Anual">Anual</option>
-      </select>
-    </div>
-    <button class="btn btn-sm btn-primary" onclick={applyFilters}>Aplicar</button>
-    {#if rangeDays > 0}
-      <span class="range-info">{rangeDays}d &middot; {chartData.length}b</span>
-    {/if}
-    <button class="btn btn-sm btn-icon" onclick={loadData} disabled={loading} title="Refrescar">
-      {loading ? '⏳' : '🔄'}
-    </button>
+{#snippet emptyState(text: string)}
+  <div class="empty-state">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M4 19V5M4 19h16" />
+      <path d="M8 15l3-3 2 2 4-5" />
+    </svg>
+    <p>{text}</p>
   </div>
-  {/if}
+{/snippet}
 
-  <div class="est-tabs" role="tablist" aria-label="Secciones de estadísticas">
-    <button role="tab" aria-selected={activeTab === 'ventas'} class="est-tab" class:active={activeTab === 'ventas'} onclick={() => switchTab('ventas')}>📊 Ventas</button>
-    <button role="tab" aria-selected={activeTab === 'entregas'} class="est-tab" class:active={activeTab === 'entregas'} onclick={() => switchTab('entregas')}>🚚 Tiempos de entrega</button>
-    <button role="tab" aria-selected={activeTab === 'formas-pago'} class="est-tab" class:active={activeTab === 'formas-pago'} onclick={() => switchTab('formas-pago')}>💳 Formas de pago</button>
-    <button role="tab" aria-selected={activeTab === 'demanda'} class="est-tab" class:active={activeTab === 'demanda'} onclick={() => switchTab('demanda')}>📈 Curva de demanda</button>
-    <button role="tab" aria-selected={activeTab === 'ciclo'} class="est-tab" class:active={activeTab === 'ciclo'} onclick={() => switchTab('ciclo')}>🔁 Ciclo de compra</button>
-    {#if rangeDays > 0 && activeTab !== 'formas-pago' && activeTab !== 'demanda' && activeTab !== 'ciclo'}
-      <span class="range-info">{rangeDays}d · cohorte por entrega real</span>
-    {/if}
-  </div>
-
-  {#if activeTab === 'ventas'}
-  <div class="est-kpis">
-    {#if kpis.length > 0}
-      <div class="kpi-card">
-        <span class="kpi-label">Ventas brutas</span>
-        <span class="kpi-value">{kpis[0].value}</span>
-        <span class="kpi-sub">Global: {formatCurrency(globalVentasTotal)} &middot; Tabla: {formatCurrency(monthlyTableSum)}</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Cantidad de ventas</span>
-        <span class="kpi-value">{kpis[1].value}</span>
-        <span class="kpi-sub">Global: {globalCantidad}</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Ticket promedio</span>
-        <span class="kpi-value">{kpis[2].value}</span>
-        <span class="kpi-sub">Global: {formatCurrency(globalTicketProm)}</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Unidades vendidas</span>
-        <span class="kpi-value">{kpis[3].value}</span>
-        <span class="kpi-sub">Global: {globalUnidadesTotal}</span>
-      </div>
-    {/if}
-    <div class="kpi-card">
-      <span class="kpi-label">Clientes</span>
-      <span class="kpi-value">{totalClientes}</span>
-      <span class="kpi-sub">Activos en período: {clientesActivos}</span>
-    </div>
-    <div class="kpi-card kpi-card-forecast">
-      <span class="kpi-label">Pronóstico del mes</span>
-      <span class="kpi-value">{formatCurrency(forecastProyeccion)}</span>
-      <span class="kpi-sub">
-        Prom. diario: {formatCurrency(forecastPromedioDiario)}
-        &middot; Día {forecastDiasTranscurridos}/{forecastDiasTotales}
-      </span>
-    </div>
-  </div>
-
-  <div class="est-meta">
-    <div class="meta-left">
-      <div class="meta-header">
-        <span class="meta-title">Meta mensual: {fullMonthName(new Date())}</span>
-        {#if metaEditable}
-          <div class="meta-edit-group">
-            <span class="meta-currency">$</span>
-            <input
-              type="number"
-              class="meta-input"
-              bind:value={metaInputValue}
-              placeholder="Ingresar meta..."
-              onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') saveMeta(); if (e.key === 'Escape') { metaEditable = false; metaInputValue = metaMensual > 0 ? String(metaMensual) : ''; } }}
-            />
-            <button class="meta-btn meta-btn-save" onclick={saveMeta}>✓</button>
-            <button class="meta-btn meta-btn-cancel" onclick={() => { metaEditable = false; metaInputValue = metaMensual > 0 ? String(metaMensual) : ''; }}>✕</button>
-          </div>
-        {:else}
-          <div class="meta-display-group">
-            <span class="meta-amount">{formatCurrency(metaMensual > 0 ? metaMensual : (forecastProyeccion > 0 ? Math.round(forecastProyeccion * 1.1) : 0))}</span>
-            <button class="meta-btn meta-btn-edit" onclick={startEditMeta} title="Editar meta">✏️</button>
-          </div>
-        {/if}
-      </div>
-      {#if metaMensual > 0}
-        <div class="meta-progress-wrap">
-          <div class="meta-progress-bar">
-            <div class="meta-progress-fill" style="width: {metaPorcentaje}%"></div>
-          </div>
-          <span class="meta-progress-text">{metaPorcentaje.toFixed(1)}%</span>
-        </div>
-        <div class="meta-stats">
-          <span>Ventas actuales: <strong>{formatCurrency(forecastVentasActuales)}</strong></span>
-          <span>Faltante: <strong class="meta-restante">{formatCurrency(metaRestante)}</strong></span>
-        </div>
-      {/if}
-    </div>
-    <div class="meta-right">
-      <span class="meta-helper-text">
-        {metaMensual === 0
-          ? 'Definí una meta para hacer seguimiento mensual.'
-          : metaPorcentaje >= 100
-            ? '¡Meta alcanzada!'
-            : `Te faltan ${formatCurrency(metaRestante)} para llegar a la meta.`}
-      </span>
-    </div>
-  </div>
-
-  <div class="est-body">
-    <div class="est-main">
-      <div class="est-chart-container">
-        <h3>{chartTitle}</h3>
-        {#if chartData.length === 0}
-          <div class="chart-empty">Sin datos para el período</div>
-        {:else}
-          <div class="chart-wrap">
-            <canvas bind:this={canvasEl}></canvas>
-          </div>
-        {/if}
-      </div>
-
-      <div class="est-monthly">
-        <h3>Análisis mensual</h3>
-        {#if monthlyTable.length === 0}
-          <div class="chart-empty">Sin datos</div>
-        {:else}
-          <div class="est-table-wrap monthly-wrap">
-            <table class="est-table">
-              <thead>
-                <tr>
-                  <th>Mes</th>
-                  <th class="td-r">Ventas</th>
-                  <th class="td-r"># Ventas</th>
-                  <th class="td-r">Ticket prom.</th>
-                  <th class="td-r">Δ vs anterior</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#each monthlyTable as row}
-                  <tr>
-                    <td class="monthly-month">{row.label}</td>
-                    <td class="td-r">{formatCurrency(row.total)}</td>
-                    <td class="td-r">{row.count}</td>
-                    <td class="td-r">{formatCurrency(row.avg)}</td>
-                    <td class="td-r" style="color: {row.change > 0 ? '#27ae60' : row.change < 0 ? '#e74c3c' : '#888'}">
-                      {row.change > 0 ? '+' : ''}{row.change.toFixed(1)}%
-                    </td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        {/if}
-      </div>
-
-      <div class="est-tables-row">
-        <div class="est-table-section">
-          <h3>Top Clientes</h3>
-          <div class="est-table-wrap">
-            <table class="est-table">
-              <thead>
-                <tr><th>Cliente</th><th class="td-r">Total</th><th class="td-r">Unid.</th></tr>
-              </thead>
-              <tbody>
-                {#each topClientes.slice(0, 10) as c}
-                  <tr>
-                    <td>{c.cliente}</td>
-                    <td class="td-r">{formatCurrency(c.total)}</td>
-                    <td class="td-r">{c.unidades}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        </div>
-        <div class="est-table-section">
-          <h3>Top Productos</h3>
-          <div class="est-table-wrap">
-            <table class="est-table">
-              <thead>
-                <tr><th>Producto</th><th class="td-r">Total</th><th class="td-r">Unid.</th></tr>
-              </thead>
-              <tbody>
-                {#each topProductos.slice(0, 10) as p}
-                  <tr>
-                    <td>{p.producto}</td>
-                    <td class="td-r">{formatCurrency(p.total)}</td>
-                    <td class="td-r">{p.unidades}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-
-      <div class="est-recurrencia">
-        <div class="rec-head">
-          <h3>Recurrencia de clientes</h3>
-          <div class="rec-controls">
-            <div class="rec-seg" role="group" aria-label="Período de análisis">
-              <button class:active={recPeriod === '6m'} onclick={() => recPeriod = '6m'}>6m</button>
-              <button class:active={recPeriod === '12m'} onclick={() => recPeriod = '12m'}>12m</button>
-              <button class:active={recPeriod === '24m'} onclick={() => recPeriod = '24m'}>24m</button>
-              <button class:active={recPeriod === 'all'} onclick={() => recPeriod = 'all'}>Toda</button>
-            </div>
-            <div class="rec-seg" role="group" aria-label="Modo de conteo">
-              <button class:active={recCountMode === 'ocasiones'} onclick={() => recCountMode = 'ocasiones'} title="Cuenta días únicos de compra">Ocasiones</button>
-              <button class:active={recCountMode === 'facturas'} onclick={() => recCountMode = 'facturas'} title="Cuenta cada factura">Facturas</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="rec-periodo">
-          Período analizado: <strong>{recurrencia.periodoLabel}</strong>
-          &middot; {recurrencia.totalFacturasPeriodo} facturas
-          &middot; {recurrencia.totalOcasionesPeriodo} ocasiones de compra
-          {#if recurrencia.facturasSinCliente > 0}
-            &middot; <span class="rec-warn">{recurrencia.facturasSinCliente} facturas sin cliente identificado (omitidas)</span>
-          {/if}
-        </div>
-
-        <div class="rec-kpis">
-          <div class="rec-kpi">
-            <span class="rec-kpi-label">Clientes activos</span>
-            <span class="rec-kpi-value">{recurrencia.activos}</span>
-            <span class="rec-kpi-sub">únicos con ≥1 compra</span>
-          </div>
-          <div class="rec-kpi">
-            <span class="rec-kpi-label">Clientes recurrentes</span>
-            <span class="rec-kpi-value">{recurrencia.recurrentes}</span>
-            <span class="rec-kpi-sub">≥2 compras</span>
-          </div>
-          <div class="rec-kpi">
-            <span class="rec-kpi-label">Tasa de recurrencia</span>
-            <span class="rec-kpi-value">{recurrencia.tasaRecurrencia.toFixed(1)}%</span>
-            <span class="rec-kpi-sub">{recurrencia.recurrentes} / {recurrencia.activos}</span>
-          </div>
-          <div class="rec-kpi">
-            <span class="rec-kpi-label">Compras prom. / cliente</span>
-            <span class="rec-kpi-value">{recurrencia.comprasPromedio.toFixed(2)}</span>
-            <span class="rec-kpi-sub">{recurrencia.totalCompras} / {recurrencia.activos}</span>
-          </div>
-          <div class="rec-kpi">
-            <span class="rec-kpi-label">% facturación recurrentes</span>
-            <span class="rec-kpi-value">{recurrencia.pctFacturacionRecurrentes.toFixed(1)}%</span>
-            <span class="rec-kpi-sub">{formatCurrency(recurrencia.facturacionRecurrentes)} de {formatCurrency(recurrencia.totalFacturacion)}</span>
-          </div>
-        </div>
-
-        <div class="rec-grid">
-          <div class="rec-block">
-            <h4>Distribución por cantidad de compras</h4>
-            <table class="est-table">
-              <thead><tr><th>Segmento</th><th class="td-r">Clientes</th><th class="td-r">% de activos</th></tr></thead>
-              <tbody>
-                {#each recurrencia.segmentos as s}
-                  <tr>
-                    <td>{s.label}</td>
-                    <td class="td-r">{s.clientes}</td>
-                    <td class="td-r">{s.pct.toFixed(1)}%</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-
-          <div class="rec-block">
-            <h4>Nuevos vs recurrentes</h4>
-            <table class="est-table">
-              <tbody>
-                <tr><td>Clientes nuevos</td><td class="td-r">{recurrencia.nuevosAplica ? recurrencia.nuevos : '—'}</td></tr>
-                <tr><td>Facturación de nuevos</td><td class="td-r">{recurrencia.nuevosAplica ? formatCurrency(recurrencia.facturacionNuevos) : '—'}</td></tr>
-                <tr><td>% de facturación</td><td class="td-r">{recurrencia.nuevosAplica ? recurrencia.pctFacturacionNuevos.toFixed(1) + '%' : '—'}</td></tr>
-                <tr><td>Clientes recuperados</td><td class="td-r">{recurrencia.recuperadosAplica ? recurrencia.recuperados : '—'}</td></tr>
-              </tbody>
-            </table>
-            {#if !recurrencia.nuevosAplica}
-              <p class="rec-note">Con "Toda la historia" no hay historia previa fuera del período: nuevos y recuperados no aplican.</p>
-            {/if}
-          </div>
-
-          <div class="rec-block">
-            <h4>Intervalo promedio entre compras</h4>
-            <div class="rec-big">{recurrencia.intervaloPromedio != null ? recurrencia.intervaloPromedio.toFixed(1) + ' días' : '—'}</div>
-            <p class="rec-note">Promedio de {recurrencia.intervalosCount} intervalos consecutivos (clientes con ≥2 compras en el período).</p>
-          </div>
-
-          <div class="rec-block">
-            <h4>Facturación de clientes recurrentes</h4>
-            <div class="rec-big">{formatCurrency(recurrencia.facturacionRecurrentes)}</div>
-            <p class="rec-note">{recurrencia.pctFacturacionRecurrentes.toFixed(1)}% de {formatCurrency(recurrencia.totalFacturacion)} facturado en el período.</p>
-          </div>
-        </div>
-
-        <div class="rec-block">
-          <h4>Top 10 clientes recurrentes</h4>
-          {#if recurrencia.topRecurrentes.length === 0}
-            <div class="chart-empty">Sin clientes con 2 o más compras en el período</div>
-          {:else}
-            <div class="est-table-wrap">
-              <table class="est-table">
-                <thead>
-                  <tr>
-                    <th>Cliente</th>
-                    <th class="td-r">Compras</th>
-                    <th class="td-r">Facturación</th>
-                    <th class="td-r">Ticket prom.</th>
-                    <th class="td-r">Primera compra</th>
-                    <th class="td-r">Última compra</th>
-                    <th class="td-r">Días prom.</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {#each recurrencia.topRecurrentes as r}
-                    <tr>
-                      <td>{r.cliente}</td>
-                      <td class="td-r">{r.compras}</td>
-                      <td class="td-r">{formatCurrency(r.facturacion)}</td>
-                      <td class="td-r">{formatCurrency(r.ticketProm)}</td>
-                      <td class="td-r">{formatFechaMs(r.primera)}</td>
-                      <td class="td-r">{formatFechaMs(r.ultima)}</td>
-                      <td class="td-r">{r.diasProm != null ? r.diasProm.toFixed(1) : '—'}</td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          {/if}
-        </div>
-
-        <div class="rec-block">
-          <h4>Clientes de alta frecuencia (≥6 compras en 12 meses)</h4>
-          {#if recurrencia.altaFrecuencia.length === 0}
-            <div class="chart-empty">Sin clientes con 6 o más compras en los últimos 12 meses</div>
-          {:else}
-            <div class="est-table-wrap">
-              <table class="est-table">
-                <thead>
-                  <tr>
-                    <th>Cliente</th>
-                    <th class="td-r">Compras</th>
-                    <th class="td-r">Facturación</th>
-                    <th class="td-r">Última compra</th>
-                    <th class="td-r">Días prom.</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {#each recurrencia.altaFrecuencia as r}
-                    <tr>
-                      <td>{r.cliente}</td>
-                      <td class="td-r">{r.compras}</td>
-                      <td class="td-r">{formatCurrency(r.facturacion)}</td>
-                      <td class="td-r">{formatFechaMs(r.ultima)}</td>
-                      <td class="td-r">{r.diasProm != null ? r.diasProm.toFixed(1) : '—'}</td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          {/if}
-        </div>
-
-        <div class="rec-interpretacion">
-          <strong>Interpretación:</strong> {recurrencia.interpretacion}
-        </div>
-      </div>
-    </div>
-  </div>
-  {:else if activeTab === 'entregas'}
-  <!-- ── TAB ENTREGAS: reemplaza la pantalla ── -->
-  <div class="ent-kpis">
-    <div class="kpi-card kpi-main" title="Suma de todas las demoras dividida por la cantidad de entregas">
-      <span class="kpi-label">Promedio de entrega</span>
-      <span class="kpi-value">{entregasKpi.prom != null ? entregasKpi.prom.toFixed(1) + ' d' : '—'}</span>
-      <span class="kpi-sub">{entregasKpi.n} entregadas · media aritmética</span>
-    </div>
-    <div class="kpi-card" title="Si ordenás todas las demoras de menor a mayor, es el valor del medio: la mitad de los pedidos se entregó en menos tiempo que este">
-      <span class="kpi-label">Pedido típico (mediana)</span>
-      <span class="kpi-value">{entregasKpi.med != null ? entregasKpi.med.toFixed(1) + ' d' : '—'}</span>
-      <span class="kpi-sub">la mitad tardó menos que esto</span>
-    </div>
-    <div class="kpi-card" title="Solo 1 de cada 10 pedidos tarda más que este valor">
-      <span class="kpi-label">Peor 10% (más de)</span>
-      <span class="kpi-value">{entregasKpi.p90 != null ? entregasKpi.p90.toFixed(0) + ' d' : '—'}</span>
-      <span class="kpi-sub">9 de cada 10 se entregan antes</span>
-    </div>
-    <div class="kpi-card">
-      <span class="kpi-label">Entregadas ≤ 7 días</span>
-      <span class="kpi-value">{entregasKpi.pctLe7.toFixed(1)}%</span>
-      <span class="kpi-sub">{entregasKpi.le7} de {entregasKpi.n} · ≤15d: {entregasKpi.le15}</span>
-    </div>
-    <div class="kpi-card">
-      <span class="kpi-label">Lentas &gt; 30 días</span>
-      <span class="kpi-value">{entregasKpi.gt30}</span>
-      <span class="kpi-sub">Pendientes: {entregasKpi.pendientes} · Inválidas: {entregasKpi.invalidas}</span>
-    </div>
-  </div>
-  <p class="rec-note">Cómo leerlo: <strong>Promedio</strong> = media de todas las demoras (es la cifra de referencia). <strong>Pedido típico</strong> = la mitad de los pedidos se entregó en menos tiempo que ese valor (no lo mueven los casos extremos). <strong>Peor 10%</strong> = solo 1 de cada 10 pedidos tarda más que eso.</p>
-
-  {#if entregasLoading}
-    <div class="chart-empty">Cargando tiempos de entrega…</div>
-  {:else if entregasError && !entregasLoaded}
-    <div class="chart-empty">⚠️ {entregasError} <button class="btn btn-sm btn-primary" onclick={() => loadEntregas(true)}>Reintentar</button></div>
-  {:else if !entregasLoaded}
-    <div class="chart-empty">Cargando…</div>
-  {:else}
-  {#if entregasTruncada}
-    <p class="rec-note">⚠️ Se alcanzó el tope de {ENTREGAS_LIMIT} facturas: el anual puede estar incompleto. Achicá el rango de fechas.</p>
-  {/if}
-  <div class="ent-grid">
-    <div class="est-monthly">
-      <h3>Distribución de demoras</h3>
-      {#if entregasBuckets.length === 0 || entregasKpi.n === 0}
-        <div class="chart-empty">Sin entregas en el período</div>
-      {:else}
-        <div class="bucket-list">
-          {#each entregasBuckets as b}
-            <div class="bucket-row">
-              <span class="bucket-label">{b.label}</span>
-              <div class="bucket-bar"><div class="bucket-fill" style="width: {b.pct}%"></div></div>
-              <span class="bucket-n">{b.n} · {b.pct.toFixed(1)}%</span>
-            </div>
-          {/each}
-        </div>
-      {/if}
+<div class="estadisticas stats-scene">
+  <div class="control-shell">
+    <div class="tabbar" role="tablist" aria-label="Secciones de estadísticas">
+      <button type="button" role="tab" aria-selected={activeTab === 'ventas'} class="tab-btn" class:active={activeTab === 'ventas'} onclick={() => switchTab('ventas')}>
+        <span class="tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5M4 19h16M8 15l4-4 3 3 5-6"/></svg></span>
+        <span>Ventas</span>
+      </button>
+      <button type="button" role="tab" aria-selected={activeTab === 'entregas'} class="tab-btn" class:active={activeTab === 'entregas'} onclick={() => switchTab('entregas')}>
+        <span class="tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7z"/><circle cx="7.5" cy="18" r="1.8"/><circle cx="17.5" cy="18" r="1.8"/></svg></span>
+        <span>Entregas</span>
+      </button>
+      <button type="button" role="tab" aria-selected={activeTab === 'formas-pago'} class="tab-btn" class:active={activeTab === 'formas-pago'} onclick={() => switchTab('formas-pago')}>
+        <span class="tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5.5" width="18" height="13" rx="2.2"/><path d="M3 10h18M7 14.5h4"/></svg></span>
+        <span>Formas de pago</span>
+      </button>
+      <button type="button" role="tab" aria-selected={activeTab === 'demanda'} class="tab-btn" class:active={activeTab === 'demanda'} onclick={() => switchTab('demanda')}>
+        <span class="tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 7-8"/><path d="M14 7h6v6"/></svg></span>
+        <span>Demanda</span>
+      </button>
+      <button type="button" role="tab" aria-selected={activeTab === 'ciclo'} class="tab-btn" class:active={activeTab === 'ciclo'} onclick={() => switchTab('ciclo')}>
+        <span class="tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.4 6.4"/><path d="M20 4v7h-7"/></svg></span>
+        <span>Ciclo de compra</span>
+      </button>
     </div>
 
-    <div class="est-monthly">
-      <h3>Promedio mensual (por fecha de entrega)</h3>
-      {#if entregasMensual.length === 0}
-        <div class="chart-empty">Sin datos</div>
-      {:else}
-        <div class="est-table-wrap">
-          <table class="est-table">
-            <thead><tr><th>Mes</th><th class="td-r">Entregadas</th><th class="td-r" title="Media aritmética del mes">Promedio</th><th class="td-r" title="La mitad de los pedidos del mes se entregó en menos tiempo que este valor">Típico</th></tr></thead>
-            <tbody>
-              {#each entregasMensual as m}
-                <tr>
-                  <td class="monthly-month">{m.label}</td>
-                  <td class="td-r">{m.n}</td>
-                  <td class="td-r">{m.prom != null ? m.prom.toFixed(1) + ' d' : '—'}</td>
-                  <td class="td-r">{m.med != null ? m.med.toFixed(1) + ' d' : '—'}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
+    <div class="filter-bar">
+      {#if activeTab === 'ventas' || activeTab === 'entregas'}
+        <div class="presets" role="group" aria-label="Rango rápido">
+          <button type="button" class="preset-btn" class:active={rangeDays === 7} onclick={() => setPreset('7days')}>7 días</button>
+          <button type="button" class="preset-btn" class:active={rangeDays >= 28 && rangeDays <= 31} onclick={() => setPreset('month')}>Mes</button>
+          <button type="button" class="preset-btn" class:active={rangeDays >= 85 && rangeDays <= 95} onclick={() => setPreset('3months')}>3 meses</button>
+          <button type="button" class="preset-btn" class:active={rangeDays >= 360} onclick={() => setPreset('year')}>Año</button>
         </div>
+        <div class="date-range">
+          <label class="date-field">
+            <span>Desde</span>
+            <input type="date" bind:value={startDate} onchange={applyFilters} aria-label="Desde" />
+          </label>
+          <label class="date-field">
+            <span>Hasta</span>
+            <input type="date" bind:value={endDate} onchange={applyFilters} aria-label="Hasta" />
+          </label>
+        </div>
+        <div class="filter-spacer"></div>
+        <span class="range-sum">{rangeDays} días</span>
+        <button type="button" class="clear-btn" onclick={applyFilters}>Aplicar</button>
+        <button type="button" class="clear-btn" onclick={loadData} disabled={loading} title="Recargar datos">
+          {loading ? 'Cargando…' : 'Actualizar'}
+        </button>
+      {:else if activeTab === 'formas-pago'}
+        <div class="seg" role="group" aria-label="Período de pagos">
+          <button type="button" class:active={pagoPeriodo === '12m'} onclick={() => (pagoPeriodo = '12m')}>12 meses</button>
+          <button type="button" class:active={pagoPeriodo === '24m'} onclick={() => (pagoPeriodo = '24m')}>24 meses</button>
+          <button type="button" class:active={pagoPeriodo === 'all'} onclick={() => (pagoPeriodo = 'all')}>Toda la historia</button>
+        </div>
+        <div class="filter-spacer"></div>
+        <button type="button" class="clear-btn" onclick={() => loadPagos(true)} disabled={pagosLoading}>
+          {pagosLoading ? 'Cargando…' : 'Actualizar pagos'}
+        </button>
+      {:else if activeTab === 'demanda'}
+        <div class="seg" role="group" aria-label="Ventana histórica">
+          <button type="button" class:active={demandaVentana === '6m'} onclick={() => (demandaVentana = '6m')}>6 meses</button>
+          <button type="button" class:active={demandaVentana === '12m'} onclick={() => (demandaVentana = '12m')}>12 meses</button>
+          <button type="button" class:active={demandaVentana === '24m'} onclick={() => (demandaVentana = '24m')}>24 meses</button>
+          <button type="button" class:active={demandaVentana === 'all'} onclick={() => (demandaVentana = 'all')}>Toda</button>
+        </div>
+        <div class="filter-spacer"></div>
+        <button type="button" class="clear-btn" onclick={() => (infoModal = 'demanda')} title="Cómo se calcula">Cómo se calcula</button>
+        <button type="button" class="clear-btn" onclick={() => loadDemanda(true)} disabled={demandaLoading}>
+          {demandaLoading ? 'Cargando…' : 'Actualizar'}
+        </button>
+      {:else if activeTab === 'ciclo'}
+        <div class="seg" role="group" aria-label="Período de análisis">
+          <button type="button" class:active={cicloPeriodo === '6m'} onclick={() => (cicloPeriodo = '6m')}>6 meses</button>
+          <button type="button" class:active={cicloPeriodo === '12m'} onclick={() => (cicloPeriodo = '12m')}>12 meses</button>
+          <button type="button" class:active={cicloPeriodo === '24m'} onclick={() => (cicloPeriodo = '24m')}>24 meses</button>
+          <button type="button" class:active={cicloPeriodo === 'all'} onclick={() => (cicloPeriodo = 'all')}>Toda</button>
+        </div>
+        <div class="filter-spacer"></div>
+        <button type="button" class="clear-btn" onclick={() => (infoModal = 'ciclo')} title="Cómo se calcula">Cómo se calcula</button>
+        <button type="button" class="clear-btn" onclick={loadData} disabled={loading}>
+          {loading ? 'Cargando…' : 'Actualizar'}
+        </button>
       {/if}
     </div>
   </div>
 
-  <div class="est-monthly">
-    <div class="rec-head">
-      <h3>Promedio por tipo de pedido</h3>
-    </div>
-    <p class="rec-note">Cada item se clasifica por su variante (lienzo/lona/doble/sin tela…) y si no hay variante por palabras clave (rollo, pintura, bastidor). Una factura mixta suma su demora a cada tipo presente; <strong>Solo</strong> = facturas exclusivas de ese tipo. ▸ en <strong>cada tipo despliega sus subgrupos sin medidas (ej. Lienzo Profesional, Doble 4cm). En <strong>Ajuste</strong> podés mover un subgrupo a otro grupo o quitarlo del cálculo (↩ vuelve al automático); los cambios se guardan en esta máquina.</p>
-    {#if entregasTipos.every(t => t.facturas === 0)}
-      <div class="chart-empty">Sin entregas en el período</div>
-    {:else}
-      <div class="est-table-wrap">
-        <table class="est-table">
-          <thead><tr><th>Tipo</th><th class="td-r">Facturas</th><th class="td-r" title="Facturas que traen solo este tipo">Solo</th><th class="td-r">Unid.</th><th class="td-r" title="Media aritmética: la cifra de referencia">Promedio</th><th class="td-r" title="La mitad de los pedidos de este tipo se entregó en menos tiempo">Típico</th><th class="td-r" title="Solo 1 de cada 10 pedidos de este tipo tarda más que esto">Peor 10%</th><th>Ajuste</th></tr></thead>
-          <tbody>
-            {#each entregasTipos as t}
-              <tr>
-                <td title={t.hint}>
-                  {#if t.detalle.length > 0}
-                    <button class="mini-toggle" onclick={() => tiposExpand[t.key] = !tiposExpand[t.key]} title="Ver subgrupos">{tiposExpand[t.key] ? '▾' : '▸'}</button>
-                  {/if}
-                  {t.label}
-                </td>
-                <td class="td-r">{t.facturas}</td>
-                <td class="td-r">{t.solo}</td>
-                <td class="td-r">{t.unidades}</td>
-                <td class="td-r"><strong>{t.prom != null ? t.prom.toFixed(1) + ' d' : '—'}</strong></td>
-                <td class="td-r">{t.med != null ? t.med.toFixed(1) + ' d' : '—'}</td>
-                <td class="td-r">{t.p90 != null ? t.p90.toFixed(0) + ' d' : '—'}</td>
-                <td></td>
-              </tr>
-              {#if tiposExpand[t.key] && t.detalle.length > 0}
-                {#each t.detalle as d}
-                  <tr class="tipo-detalle-row">
-                    <td class="tipo-sub">↳ {d.display}{#if d.manual} <span class="man-tag">manual</span>{/if}{#if d.quitado} <span class="man-tag quit">quitado</span>{/if}</td>
-                    <td class="td-r">{d.facturas}</td>
-                    <td class="td-r"></td>
-                    <td class="td-r">{d.unidades}</td>
-                    <td class="td-r">{d.prom != null ? d.prom.toFixed(1) + ' d' : '—'}</td>
-                    <td class="td-r">{d.med != null ? d.med.toFixed(1) + ' d' : '—'}</td>
-                    <td class="td-r"></td>
-                    <td>
-                      <div class="ajuste-ctl">
-                        <select class="mini-sel" value={tiposOverrides[d.key] ?? d.auto} onchange={(e) => moverSubgrupo(d.key, e.currentTarget.value, d.auto)} title="Mover subgrupo a otro grupo">
-                          {#each TIPOS_PEDIDO as opt}
-                            <option value={opt.key}>{opt.label}</option>
-                          {/each}
-                          <option value="__quitar">Quitar del cálculo</option>
-                        </select>
-                        {#if (tiposOverrides[d.key] ?? null) !== null}
-                          <button class="mini-toggle" onclick={() => revertirSubgrupo(d.key)} title="Volver a clasificación automática">↩</button>
-                        {/if}
-                      </div>
-                    </td>
-                  </tr>
-                {/each}
+  {#key activeTab}
+    <div class="tab-panel" role="tabpanel">
+      {#if activeTab === 'ventas'}
+        {#if loading && facturas.length === 0}
+          {@render emptyState('Cargando ventas…')}
+        {:else}
+          <HeroPanel eyebrow="Resumen de ventas" periodLabel={`${fmtFechaInput(startDate)} – ${fmtFechaInput(endDate)}`}>
+            <p class="hero-kicker">Vendiste en el período</p>
+            <div class="hero-number"><AnimatedNumber value={ventasView.a.total} format={fmtMoney} delay={40} /></div>
+            <div class="hero-context">
+              <TrendPill delta={ventasView.deltaTotal} goodWhen="up" size="md" />
+              <span>
+                {#if ventasView.prevTotal != null}
+                  vs. {fmtMoney(ventasView.prevTotal)} del período anterior
+                {:else}
+                  sin período anterior comparable
+                {/if}
+              </span>
+            </div>
+            <p class="hero-note">
+              {#if ventasView.sinDatos}
+                No hay ventas confirmadas en este rango. Probá ampliar las fechas.
+              {:else}
+                {fmtInt(ventasView.a.cantidad)} ventas confirmadas · ticket promedio {fmtMoney(ventasView.a.ticket)} · {fmtInt(ventasView.a.clientes)} clientes activos.
               {/if}
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
-  </div>
+            </p>
+            {#snippet viz()}
+              <div class="hero-spark">
+                <div class="hero-spark-head"><span>Evolución de ventas</span><span class="hero-spark-unit">{etiquetaVentas()}</span></div>
+                <Sparkline values={ventasView.buckets.map(b => b.total)} color="var(--accent)" height={84} width={290} showEndDot ariaLabel="Evolución de las ventas en el período" />
+                <div class="hero-spark-foot"><span>{fmtDayShort(parseDate(startDate))}</span><span>{fmtDayShort(parseDate(endDate))}</span></div>
+              </div>
+            {/snippet}
+          </HeroPanel>
 
-  <div class="est-monthly">
-    <div class="rec-head">
-      <h3>Promedio por producto (hereda demora de su factura)</h3>
-      <div class="rec-controls">
-        <label class="mini-label">Mín. facturas <input type="number" min="1" max="20" bind:value={entregasMinN} oninput={onMinNInput} onchange={() => buildEntregasView()} class="mini-input" /></label>
-        <div class="rec-seg" role="group" aria-label="Orden">
-          <button class:active={entregasSort === 'prom'} onclick={() => setEntregasSort('prom')}>Más lentos</button>
-          <button class:active={entregasSort === 'facturas'} onclick={() => setEntregasSort('facturas')}>Más vendidos</button>
-        </div>
-        <button class="btn btn-sm btn-icon" onclick={() => loadEntregas(true)} title="Recargar entregas">🔄</button>
-      </div>
-    </div>
-    <p class="rec-note">Origen = <code>created_at</code> (o <code>fecha</code> si falta) → entrega = <code>entregado_at</code> (UTC→AR, truncado a día). Se excluyen pendientes, negativos y &gt;365d. <strong>Promedio</strong> ordena la tabla por defecto; <strong>Típico</strong> = mediana (mitad por debajo); <strong>Peor 10%</strong> = solo 1 de cada 10 tarda más.</p>
-    {#if entregasProductos.length === 0}
-      <div class="chart-empty">Sin productos con ≥{entregasMinN} facturas entregadas en el período</div>
-    {:else}
-      <div class="est-table-wrap">
-        <table class="est-table">
-          <thead><tr><th>Producto</th><th class="td-r">Facturas</th><th class="td-r">Unid.</th><th class="td-r" title="Media aritmética: la cifra de referencia">Promedio</th><th class="td-r" title="La mitad de los pedidos de este producto se entregó en menos tiempo">Típico</th><th class="td-r" title="Solo 1 de cada 10 pedidos de este producto tarda más que esto">Peor 10%</th></tr></thead>
-          <tbody>
-            {#each entregasProductos as p}
-              <tr>
-                <td>{p.display}</td>
-                <td class="td-r">{p.facturas}</td>
-                <td class="td-r">{p.unidades}</td>
-                <td class="td-r"><strong>{p.prom.toFixed(1)} d</strong></td>
-                <td class="td-r">{p.med != null ? p.med.toFixed(1) + ' d' : '—'}</td>
-                <td class="td-r">{p.p90 != null ? p.p90.toFixed(0) + ' d' : '—'}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
-  </div>
+          <div class="stats-cards">
+            <StatCard label="Ticket promedio" value={ventasView.a.ticket} format={fmtMoney} delta={ventasView.deltaTicket} deltaGood="up" sub="{fmtInt(ventasView.a.cantidad)} ventas en el período" accent="var(--st-blue)" delay={40}>
+              {#snippet viz()}<Sparkline values={ventasView.buckets.map(b => b.ticket)} color="var(--st-blue)" height={34} width={220} fill={false} ariaLabel="Evolución del ticket promedio" />{/snippet}
+            </StatCard>
+            <StatCard label="Ventas confirmadas" value={ventasView.a.cantidad} format={fmtInt} delta={ventasView.deltaCantidad} deltaGood="up" sub="{fmtDec(ventasView.a.cantidad / Math.max(1, ventasView.dias), 1)} por día en promedio" accent="var(--st-teal)" delay={90}>
+              {#snippet viz()}<Sparkline values={ventasView.buckets.map(b => b.count)} color="var(--st-teal)" variant="bars" height={34} width={220} ariaLabel="Ventas por período" />{/snippet}
+            </StatCard>
+            <StatCard label="Unidades vendidas" value={ventasView.a.unidades} format={fmtInt} delta={ventasView.deltaUnidades} deltaGood="up" sub="prom. {fmtDec(ventasView.a.unidades / Math.max(1, ventasView.a.cantidad), 1)} u. por venta" accent="var(--st-violet)" delay={140} />
+            <StatCard label="Clientes activos" value={ventasView.a.clientes} format={fmtInt} delta={ventasView.deltaClientes} deltaGood="up" sub="de {totalClientes} clientes en cartera" accent="var(--st-amber)" delay={190} />
+          </div>
 
-  <div class="est-monthly">
-    <h3>Detalle por factura ({entregasRows.length})</h3>
-    {#if entregasRows.length === 0}
-      <div class="chart-empty">Sin entregas en el período</div>
-    {:else}
-      <div class="est-table-wrap ent-detalle">
-        <table class="est-table">
-          <thead><tr><th>Factura</th><th>Cliente</th><th class="td-r">Creada</th><th class="td-r">Entregada</th><th class="td-r">Demora</th></tr></thead>
-          <tbody>
-            {#each entregasRows.slice(0, 200) as r}
-              <tr>
-                <td>{r.numero}</td>
-                <td>{r.cliente}</td>
-                <td class="td-r">{r.fecha}</td>
-                <td class="td-r">{r.entregado}</td>
-                <td class="td-r">{r.valida && r.dias !== null ? r.dias + ' d' : '—'}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-        {#if entregasRows.length > 200}
-          <p class="rec-note">Mostrando 200 de {entregasRows.length} (las más lentas primero).</p>
-        {/if}
-      </div>
-    {/if}
-  </div>
-  {/if}
-  {:else if activeTab === 'demanda'}
-  <!-- ── TAB CURVA DE DEMANDA ── -->
-  <div class="fp-toolbar">
-    <div class="rec-seg" role="group" aria-label="Ventana histórica">
-      <button class:active={demandaVentana === '6m'} onclick={() => (demandaVentana = '6m')}>6 meses</button>
-      <button class:active={demandaVentana === '12m'} onclick={() => (demandaVentana = '12m')}>12 meses</button>
-      <button class:active={demandaVentana === '24m'} onclick={() => (demandaVentana = '24m')}>24 meses</button>
-      <button class:active={demandaVentana === 'all'} onclick={() => (demandaVentana = 'all')}>Toda</button>
-    </div>
-    <span class="range-info">Pronóstico: próximas {DEMANDA_HORIZONTE} semanas · por semana (lunes)</span>
-    <button class="est-info-btn" onclick={() => (infoModal = 'demanda')} title="Cómo se calcula" aria-label="Cómo se calcula la curva de demanda">ⓘ Cómo se calcula</button>
-    <button class="btn btn-sm btn-icon" onclick={() => loadDemanda(true)} title="Recargar demanda" disabled={demandaLoading}>🔄</button>
-  </div>
+          <SectionPanel title={`Ventas ${etiquetaVentas()}`}
+            sub={ventasView.mejorBucket ? `El pico fue ${ventasView.mejorBucket.label} con ${fmtMoney(ventasView.mejorBucket.total)}.` : 'Sin ventas para graficar en este rango.'}
+            delay={200} detailsLabel={`Ver tabla de ventas ${etiquetaVentas()}`}>
+            {#snippet tools()}
+              <div class="seg" role="group" aria-label="Agrupar ventas">
+                {#each ['Diario', 'Semanal', 'Mensual', 'Anual'] as v (v)}
+                  <button type="button" class:active={viewType === v} aria-pressed={viewType === v} onclick={() => (viewType = v)}>{v}</button>
+                {/each}
+              </div>
+            {/snippet}
+            {#if ventasView.sinDatos}
+              {@render emptyState('No hay ventas confirmadas en este rango.')}
+            {:else}
+              <BarChart labels={ventasView.buckets.map(b => b.label)} values={ventasView.buckets.map(b => b.total)} formatValue={(n, l) => `${l}: ${fmtMoney(n)}`} formatTick={fmtMontoEje} ariaLabel="Ventas agrupadas por período" />
+            {/if}
+            {#snippet details()}
+              <div class="data-block">
+                <h4>Ventas {etiquetaVentas()} · detalle por período</h4>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead><tr><th>Período</th><th class="num">Ventas</th><th class="num">Unidades</th><th class="num">Total</th><th class="num">Ticket prom.</th></tr></thead>
+                    <tbody>
+                      {#each ventasView.buckets as b (b.label)}
+                        <tr><td>{b.label}</td><td class="num">{fmtInt(b.count)}</td><td class="num">{fmtInt(b.unidades)}</td><td class="num">{fmtMoney(b.total)}</td><td class="num">{fmtMoney(b.ticket)}</td></tr>
+                      {:else}
+                        <tr><td colspan="5" class="muted">Sin ventas en el período.</td></tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            {/snippet}
+          </SectionPanel>
 
-  {#if demandaLoading && !demandaLoaded}
-    <div class="chart-empty">Cargando curva de demanda…</div>
-  {:else if demandaError && !demandaLoaded}
-    <div class="chart-empty">⚠️ {demandaError} <button class="btn btn-sm btn-primary" onclick={() => loadDemanda(true)}>Reintentar</button></div>
-  {:else if !demandaData}
-    <div class="chart-empty">Cargando…</div>
-  {:else if demandaData.semanasHist === 0}
-    <div class="chart-empty">Sin historial suficiente para proyectar (hacen falta pedidos en semanas anteriores a la actual).</div>
-  {:else}
-  {#if demandaTruncada}
-    <p class="rec-note">⚠️ Se alcanzó el tope de {DEMANDA_LIMIT} facturas: la historia puede estar recortada a los pedidos más recientes.</p>
-  {/if}
-  <div class="ent-kpis">
-    <div class="kpi-card kpi-main" title="Suma del pronóstico de pedidos de las próximas semanas">
-      <span class="kpi-label">Pedidos próximos {DEMANDA_HORIZONTE} sem</span>
-      <span class="kpi-value">~{fmtNum(demandaData.pedidosProximas12)}</span>
-      <span class="kpi-sub">prom. {fmtNum(demandaData.pedidosProximas12 / DEMANDA_HORIZONTE)}/sem</span>
-    </div>
-    <div class="kpi-card" title="Unidades (ítems de producto) pronosticadas por semana">
-      <span class="kpi-label">Unidades/semana (proy.)</span>
-      <span class="kpi-value">~{fmtNum(demandaData.unidadesProximas12 / DEMANDA_HORIZONTE)}</span>
-      <span class="kpi-sub">{fmtNum(demandaData.unidadesProximas12)} en {DEMANDA_HORIZONTE} sem · hist. {fmtNum(demandaData.promUnidadesSemanal)}/sem</span>
-    </div>
-    <div class="kpi-card" title="Pronóstico vs las últimas 12 semanas ya ocurridas">
-      <span class="kpi-label">Δ pedidos vs últ. 12 sem</span>
-      <span class="kpi-value">{fmtDelta(demandaData.deltaPedidosPct)}</span>
-      <span class="kpi-sub">unidades {fmtDelta(demandaData.deltaUnidadesPct)}</span>
-    </div>
-    <div class="kpi-card" title="Semana con mayor cantidad de pedidos pronosticada">
-      <span class="kpi-label">Semana pico</span>
-      <span class="kpi-value">{demandaData.picoLabel}</span>
-      <span class="kpi-sub">~{fmtNum(demandaData.picoPedidos)} pedidos</span>
-    </div>
-    <div class="kpi-card" title="Error promedio del backtest: se entrenó hasta 12 semanas atrás y se comparó el pronóstico contra lo que realmente pasó. Menor es mejor.">
-      <span class="kpi-label">Precisión estimada</span>
-      <span class="kpi-value">{demandaData.mapePedidos != null ? demandaData.mapePedidos.toFixed(0) + '% err' : '—'}</span>
-      <span class="kpi-sub">{demandaData.metodoPedidos}</span>
-    </div>
-  </div>
-
-  <div class="rec-interpretacion"><strong>Qué se viene:</strong> {demandaData.interpretacion}</div>
-
-  <div class="est-chart-container">
-    <h3>Pedidos por semana — historia y pronóstico</h3>
-    <p class="rec-note">Barras = pedidos reales por semana. Línea punteada naranja = pronóstico ({demandaData.metodoPedidos.toLowerCase()}); la banda es el rango probable según el error histórico. La semana en curso no entra al cálculo (está incompleta).</p>
-    <div class="chart-wrap">
-      <canvas bind:this={demandaCanvas}></canvas>
-    </div>
-  </div>
-
-  <div class="est-chart-container">
-    <h3>Unidades por tipo de pedido</h3>
-    <p class="rec-note">Lo que hay que preparar en el taller: cada tipo se pronostica por separado ({demandaData.metodoUnidades.toLowerCase()} en el total). Línea sólida = historia, punteada = próximas {DEMANDA_HORIZONTE} semanas. Próximas 4 semanas: {demandaPorTipo4Txt}.</p>
-    <div class="chart-wrap">
-      <canvas bind:this={demandaTiposCanvas}></canvas>
-    </div>
-  </div>
-
-  <div class="est-chart-container">
-    <h3>Productos que más se van a mover (top 10)</h3>
-    <p class="rec-note">Producto exacto (descripción canónica, fusiones unificadas), no categoría. Cada producto con historia suficiente (≥10 unidades y ≥3 semanas con venta) se pronostica por separado: sólido = historia, punteado = próximas {DEMANDA_HORIZONTE} semanas. Elegibles: {demandaData.productosElegibles}.</p>
-    <div class="chart-wrap">
-      {#if demandaData.productos.length > 0}
-        <canvas bind:this={demandaProdCanvas}></canvas>
-      {:else}
-        <div class="chart-empty">Ningún producto tiene historia suficiente para pronosticar (mínimo 10 unidades en ≥3 semanas).</div>
-      {/if}
-    </div>
-  </div>
-
-  <div class="est-monthly">
-    <h3>Forecast por producto — qué preparar</h3>
-    <p class="rec-note">Ranking por unidades proyectadas en {DEMANDA_HORIZONTE} semanas. Δ% contra las últimas 12 semanas reales. La participación es sobre el total proyectado de productos elegibles.</p>
-    {#if demandaData.productos.length === 0}
-      <div class="chart-empty">Sin productos elegibles para pronosticar</div>
-    {:else}
-    <div class="est-table-wrap">
-      <table class="est-table dem-table">
-        <thead>
-          <tr>
-            <th>Producto</th><th class="td-r">Hist. últ. 12 sem</th><th class="td-r">Proyectado 12 sem</th>
-            <th class="td-r">Δ%</th><th class="td-r">Proyectado 4 sem</th><th class="td-r">Participación</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each demandaData.productos.slice(0, 20) as p, i}
-            <tr class:dem-alto={i === 0} title={i === 0 ? 'El producto que más se va a mover' : undefined}>
-              <td class="monthly-month">{p.producto}</td>
-              <td class="td-r">{fmtNum(p.unidadesHist12)}</td>
-              <td class="td-r"><strong>~{fmtNum(p.forecast12)}</strong></td>
-              <td class="td-r" style="color: {p.deltaPct == null ? '#888' : p.deltaPct > 0 ? '#27ae60' : p.deltaPct < 0 ? '#e74c3c' : '#888'}">{fmtDelta(p.deltaPct)}</td>
-              <td class="td-r">~{fmtNum(p.forecast4)}</td>
-              <td class="td-r">{p.participacionPct.toFixed(1)}%</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-    {/if}
-  </div>
-
-  <div class="est-monthly">
-    <h3>Semana a semana (pronóstico)</h3>
-    <p class="rec-note">Filas en naranja = pedido por encima del promedio histórico + 1 desvío: semanas para tener material y manos listas. Cohorte por fecha de creación del pedido; se excluyen las no confirmadas{#if demandaData.sinFecha > 0} y {demandaData.sinFecha} sin fecha identificable{/if}.</p>
-    <div class="est-table-wrap">
-      <table class="est-table dem-table">
-        <thead>
-          <tr>
-            <th>Semana</th><th class="td-r">Pedidos est.</th><th class="td-r">Rango probable</th><th class="td-r">Unidades</th>
-            <th class="td-r">Entelado</th><th class="td-r">Sin tela</th><th class="td-r">Pintura</th><th class="td-r">Rollo</th><th class="td-r">Otros</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each demandaData.fcWeeks as w}
-            <tr class:dem-alto={w.alto} title={w.alto ? 'Por encima del promedio histórico' : undefined}>
-              <td class="monthly-month">{w.label}</td>
-              <td class="td-r">~{fmtNum(w.pedidos)}</td>
-              <td class="td-r">{fmtNum(w.pedidosLow)} – {fmtNum(w.pedidosHigh)}</td>
-              <td class="td-r">{fmtNum(w.unidades)}</td>
-              <td class="td-r">{fmtNum(w.porTipo.entelado)}</td>
-              <td class="td-r">{fmtNum(w.porTipo.sin_tela)}</td>
-              <td class="td-r">{fmtNum(w.porTipo.pintura)}</td>
-              <td class="td-r">{fmtNum(w.porTipo.rollo)}</td>
-              <td class="td-r">{fmtNum(w.porTipo.otros)}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  </div>
-  {/if}
-  {:else if activeTab === 'ciclo'}
-  <!-- ── TAB CICLO DE COMPRA ── -->
-  <div class="fp-toolbar">
-    <div class="rec-seg" role="group" aria-label="Período de análisis">
-      <button class:active={cicloPeriodo === '6m'} onclick={() => (cicloPeriodo = '6m')}>6 meses</button>
-      <button class:active={cicloPeriodo === '12m'} onclick={() => (cicloPeriodo = '12m')}>12 meses</button>
-      <button class:active={cicloPeriodo === '24m'} onclick={() => (cicloPeriodo = '24m')}>24 meses</button>
-      <button class:active={cicloPeriodo === 'all'} onclick={() => (cicloPeriodo = 'all')}>Toda la historia</button>
-    </div>
-    <span class="range-info">Compra = día único con ≥1 factura · típico = mediana de intervalos propios</span>
-    <button class="est-info-btn" onclick={() => (infoModal = 'ciclo')} title="Cómo se calcula" aria-label="Cómo se calcula el ciclo de compra">ⓘ Cómo se calcula</button>
-    <button class="btn btn-sm btn-icon" onclick={loadData} title="Recargar datos" disabled={loading}>🔄</button>
-  </div>
-
-  {#if loading && facturasRec.length === 0}
-    <div class="chart-empty">Cargando compras…</div>
-  {:else if cicloData.clientesActivosPeriodo === 0}
-    <div class="chart-empty">Sin clientes con compras identificadas en el período.</div>
-  {:else}
-  <div class="ent-kpis">
-    <div class="kpi-card kpi-main" title="Mediana de todos los intervalos entre compras consecutivas cerrados en el período. La mitad de los intervalos fue más corta que esto.">
-      <span class="kpi-label">Intervalo típico</span>
-      <span class="kpi-value">{cicloData.intervaloMediana != null ? Math.round(cicloData.intervaloMediana) + ' d' : '—'}</span>
-      <span class="kpi-sub">mediana · prom. {cicloData.intervaloPromedio != null ? cicloData.intervaloPromedio.toFixed(1) + ' d' : '—'} · {cicloData.intervalosN} intervalos</span>
-    </div>
-    <div class="kpi-card" title="Solo 1 de cada 10 intervalos supera este valor (p90). El p10 marca el piso típico.">
-      <span class="kpi-label">Dispersión (p10–p90)</span>
-      <span class="kpi-value">{cicloData.p10 != null ? Math.round(cicloData.p10) + '–' + Math.round(cicloData.p90 ?? 0) + ' d' : '—'}</span>
-      <span class="kpi-sub">90% de los ciclos dentro de ese rango</span>
-    </div>
-    <div class="kpi-card">
-      <span class="kpi-label">Intervalos ≤ 30 días</span>
-      <span class="kpi-value">{cicloData.pctLe30.toFixed(1)}%</span>
-      <span class="kpi-sub">de {cicloData.intervalosN} intervalos cerrados</span>
-    </div>
-    <div class="kpi-card" title="Ya pasaron el 80% de su ciclo típico: deberían volver pronto.">
-      <span class="kpi-label">Por vencer</span>
-      <span class="kpi-value">{cicloData.porVencerN}</span>
-      <span class="kpi-sub">{formatCurrency(cicloData.facturacionPorVencer)} en el período</span>
-    </div>
-    <div class="kpi-card ciclo-kpi-vencido" title="Superaron 1,5× su ciclo típico sin volver a comprar.">
-      <span class="kpi-label">Vencidos</span>
-      <span class="kpi-value">{cicloData.vencidosN}</span>
-      <span class="kpi-sub">{formatCurrency(cicloData.facturacionVencidos)} en el período</span>
-    </div>
-    <div class="kpi-card">
-      <span class="kpi-label">Con ciclo definido</span>
-      <span class="kpi-value">{cicloData.clientesConCiclo}</span>
-      <span class="kpi-sub">de {cicloData.clientesActivosPeriodo} activos en el período</span>
-    </div>
-  </div>
-
-  <div class="rec-interpretacion"><strong>Ciclo de compra:</strong> {cicloData.interpretacion}</div>
-
-  <div class="est-chart-container">
-    <h3>Distribución de intervalos entre compras</h3>
-    <p class="rec-note">Cada barra: cantidad de veces que un cliente volvió en ese rango de días. El “típico” es la mediana: si la mayoría de tus intervalos está a la izquierda, tus clientes vuelven rápido.</p>
-    <div class="chart-wrap">
-      <canvas bind:this={cicloCanvas}></canvas>
-    </div>
-  </div>
-
-  <div class="ent-grid">
-    <div class="est-chart-container">
-      <h3>Clientes por segmento de ciclo</h3>
-      <p class="rec-note">Según la mediana propia de cada cliente (los de una sola compra van a “Única compra”: el ciclo se calcula recién desde la segunda compra).</p>
-      <div class="chart-wrap">
-        <canvas bind:this={cicloSegCanvas}></canvas>
-      </div>
-    </div>
-    <div class="est-chart-container">
-      <h3>Evolución del intervalo típico</h3>
-      <p class="rec-note">Mediana mensual de los intervalos que cerraron ese mes. Si sube, tus clientes están tardando más en volver.</p>
-      <div class="chart-wrap">
-        {#if cicloData.evolucion.length > 0}
-          <canvas bind:this={cicloEvoCanvas}></canvas>
-        {:else}
-          <div class="chart-empty">Sin intervalos cerrados en el período</div>
-        {/if}
-      </div>
-    </div>
-  </div>
-
-  <div class="est-monthly">
-    <div class="rec-head">
-      <h3>Clientes según su ciclo ({cicloClientesVis.length})</h3>
-      <div class="rec-controls">
-        <div class="rec-seg" role="group" aria-label="Filtrar por estado">
-          <button class:active={cicloFiltro === 'todos'} onclick={() => (cicloFiltro = 'todos')}>Todos</button>
-          <button class:active={cicloFiltro === 'por-vencer'} onclick={() => (cicloFiltro = 'por-vencer')}>Por vencer</button>
-          <button class:active={cicloFiltro === 'vencido'} onclick={() => (cicloFiltro = 'vencido')}>Vencidos</button>
-          <button class:active={cicloFiltro === 'al-dia'} onclick={() => (cicloFiltro = 'al-dia')}>Al día</button>
-          <button class:active={cicloFiltro === 'sin-ciclo'} onclick={() => (cicloFiltro = 'sin-ciclo')}>Única compra</button>
-          <button class:active={cicloFiltro === 'tel-igual'} onclick={() => (cicloFiltro = 'tel-igual')} title="Clientes que comparten el mismo número de teléfono con otro cliente">Números iguales</button>
-          <button class:active={cicloFiltro === 'nombre-parecido'} onclick={() => (cicloFiltro = 'nombre-parecido')} title="Clientes con otro cliente de nombre parecido">Nombres parecidos</button>
-        </div>
-        <input
-          class="fp-search"
-          type="search"
-          placeholder="Buscar cliente…"
-          aria-label="Buscar cliente"
-          bind:value={cicloQuery}
-        />
-      </div>
-    </div>
-    <p class="rec-note">Ordenados por ratio (días desde la última compra ÷ su ciclo típico): primero los más atrasados. El ciclo se calcula desde la segunda compra; con una sola compra el cliente queda en “Única compra”. <strong>El botón ❓ aclara dudas</strong>: abre la factura y los posibles clientes duplicados (mismo teléfono o nombre parecido) para revisar. Se excluyen {cicloData.facturasSinCliente} facturas sin cliente{#if cicloData.sinFecha > 0} y {cicloData.sinFecha} sin fecha válida{/if}; historia limitada a las últimas 20.000 facturas. El gap en curso de clientes recientes todavía no cerró, por eso pueden figurar “al día”.</p>
-    {#if cicloClientesVis.length === 0}
-      <div class="chart-empty">Ningún cliente coincide con el filtro.</div>
-    {:else}
-      <div class="est-table-wrap">
-        <table class="est-table ciclo-table">
-          <thead>
-            <tr>
-              <th>Cliente</th><th>Estado</th><th class="td-r">Compras</th><th class="td-r">Última compra</th>
-              <th class="td-r">Desde última</th><th class="td-r">Ciclo típico</th><th class="td-r">Próxima est.</th><th class="td-r">Facturación per.</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each cicloClientesVis.slice(0, 100) as c}
-              <tr>
-                <td>
-                  <div class="ciclo-cliente-cell">
-                    <span>{c.nombre}</span>
-                    <button class="ciclo-dup-btn" onclick={() => abrirRevisarDuplicado(c.clienteId)} title="¿Creés que este cliente tiene una copia? Revisá" aria-label="¿Creés que este cliente tiene una copia? Revisá">
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-                    </button>
+          <div class="grid-2">
+            <SectionPanel title="Top clientes" sub="Quiénes sostienen la facturación del período." delay={260} detailsLabel="Ver tabla completa de clientes">
+              <BarList items={ventasView.topClientes.map(c => ({ label: c.nombre, value: c.total, sub: `${fmtInt(c.facturas)} ventas · ${fmtInt(c.unidades)} u.`, color: 'var(--st-blue)' }))} format={fmtMoney} limit={5} emptyText="Sin ventas en el período." />
+              {#if ventasView.topClientes.length > 5}<p class="panel-foot">Mostrando 5 de {ventasView.topClientes.length} clientes · el + muestra la tabla completa.</p>{/if}
+              {#snippet details()}
+                <div class="data-block">
+                  <h4>Clientes ({ventasView.topClientes.length})</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Cliente</th><th class="num">Ventas</th><th class="num">Unid.</th><th class="num">Total</th></tr></thead>
+                      <tbody>
+                        {#each ventasView.topClientes as c (c.nombre)}
+                          <tr><td>{c.nombre}</td><td class="num">{fmtInt(c.facturas)}</td><td class="num">{fmtInt(c.unidades)}</td><td class="num">{fmtMoney(c.total)}</td></tr>
+                        {:else}<tr><td colspan="4" class="muted">Sin clientes con ventas.</td></tr>{/each}
+                      </tbody>
+                    </table>
                   </div>
-                </td>
-                <td><span class="ciclo-badge {c.estado}">{CICLO_ESTADO_LABEL[c.estado]}</span></td>
-                <td class="td-r">{c.comprasPeriodo}</td>
-                <td class="td-r">{formatFechaMs(c.ultima)}</td>
-                <td class="td-r">{c.diasDesdeUltima} d{#if c.ratio != null} · {c.ratio.toFixed(1)}×{/if}</td>
-                <td class="td-r">{c.tipico != null ? Math.round(c.tipico) + ' d' : '—'}</td>
-                <td class="td-r">{c.proximaEsperada != null ? formatFechaMs(c.proximaEsperada) : '—'}</td>
-                <td class="td-r">{formatCurrency(c.facturacionPeriodo)}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-      {#if cicloClientesVis.length > 100}
-        <p class="rec-note">Mostrando 100 de {cicloClientesVis.length}: acotá con la búsqueda o el filtro de estado.</p>
+                </div>
+              {/snippet}
+            </SectionPanel>
+
+            <SectionPanel title="Top productos" sub="Los que más facturaron en el período." delay={310} detailsLabel="Ver tabla completa de productos">
+              <BarList items={ventasView.topProductos.map(p => ({ label: p.producto, value: p.total, sub: `${fmtInt(p.unidades)} u. · ${fmtPct(p.participacion, 1)} de la venta`, color: p.color }))} format={fmtMoney} limit={5} emptyText="Sin productos vendidos en el período." />
+              {#if ventasView.topProductos.length > 5}<p class="panel-foot">Mostrando 5 de {ventasView.topProductos.length} productos · el + muestra la tabla completa.</p>{/if}
+              {#snippet details()}
+                <div class="data-block">
+                  <h4>Productos ({ventasView.topProductos.length})</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Producto</th><th class="num">Unid.</th><th class="num">Total</th><th class="num">% venta</th></tr></thead>
+                      <tbody>
+                        {#each ventasView.topProductos as p (p.producto)}
+                          <tr><td>{p.producto}</td><td class="num">{fmtInt(p.unidades)}</td><td class="num">{fmtMoney(p.total)}</td><td class="num">{fmtPct(p.participacion, 1)}</td></tr>
+                        {:else}<tr><td colspan="4" class="muted">Sin productos vendidos.</td></tr>{/each}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              {/snippet}
+            </SectionPanel>
+          </div>
+
+          <SectionPanel title={`Meta mensual · ${fullMonthName(new Date())}`}
+            sub={metaMensual > 0 ? `Meta ${formatCurrency(metaMensual)} · proyección del mes ${formatCurrency(forecastProyeccion)}.` : `Sin meta definida · proyección del mes ${formatCurrency(forecastProyeccion)}.`}
+            delay={340} detailsLabel="Ver detalle de la meta mensual">
+            <div class="meta-progress-wrap">
+              <div class="meta-progress-bar"><div class="meta-progress-fill" style="width: {metaPorcentaje}%"></div></div>
+              <span class="meta-progress-text">{metaPorcentaje.toFixed(1)}%</span>
+            </div>
+            <p class="hero-note" style="margin-top:.2rem">
+              Facturado del mes: <strong>{formatCurrency(forecastVentasActuales)}</strong> · faltante para la meta: <strong>{formatCurrency(metaRestante)}</strong>
+            </p>
+            {#snippet details()}
+              <div class="data-block">
+                <h4>Editar meta mensual</h4>
+                {#if metaEditable}
+                  <div class="filter-row">
+                    <label class="field inline-field"><span>$</span><input type="number" min="0" bind:value={metaInputValue} aria-label="Meta mensual" /></label>
+                    <button type="button" class="btn btn-sm btn-primary" onclick={saveMeta}>Guardar</button>
+                    <button type="button" class="btn btn-sm" onclick={() => (metaEditable = false)}>Cancelar</button>
+                  </div>
+                {:else}
+                  <div class="filter-row">
+                    <span>Meta actual: <strong>{formatCurrency(metaMensual)}</strong></span>
+                    <button type="button" class="btn btn-sm" onclick={startEditMeta}>Editar meta</button>
+                  </div>
+                {/if}
+                <p class="table-note">Días transcurridos del mes: {forecastDiasTranscurridos} de {forecastDiasTotales} · promedio diario {formatCurrency(forecastPromedioDiario)}.</p>
+              </div>
+            {/snippet}
+          </SectionPanel>
+
+          <SectionPanel title="Recurrencia de clientes" sub="Cuántos clientes vuelven a comprar y cuánto aportan a la facturación." delay={380} detailsLabel="Ver detalle de recurrencia">
+            {#snippet tools()}
+              <div class="seg" role="group" aria-label="Período de recurrencia">
+                {#each [['6m', '6 meses'], ['12m', '12 meses'], ['24m', '24 meses'], ['all', 'Toda']] as [id, label] (id)}
+                  <button type="button" class:active={recPeriod === id} onclick={() => (recPeriod = id as RecPeriod)}>{label}</button>
+                {/each}
+              </div>
+              <div class="seg" role="group" aria-label="Modo de conteo">
+                <button type="button" class:active={recCountMode === 'ocasiones'} onclick={() => (recCountMode = 'ocasiones')}>Ocasiones</button>
+                <button type="button" class:active={recCountMode === 'facturas'} onclick={() => (recCountMode = 'facturas')}>Facturas</button>
+              </div>
+            {/snippet}
+            <div class="rec-kpis">
+              <div class="rec-kpi"><span class="rec-kpi-label">Clientes activos</span><span class="rec-kpi-value">{recurrencia.activos}</span><span class="rec-kpi-sub">únicos con 1 compra: {recurrencia.unicos}</span></div>
+              <div class="rec-kpi"><span class="rec-kpi-label">Clientes recurrentes</span><span class="rec-kpi-value">{recurrencia.recurrentes}</span><span class="rec-kpi-sub">2 compras o más</span></div>
+              <div class="rec-kpi"><span class="rec-kpi-label">Tasa de recurrencia</span><span class="rec-kpi-value">{recurrencia.tasaRecurrencia.toFixed(1)}%</span><span class="rec-kpi-sub">{recurrencia.recurrentes} / {recurrencia.activos}</span></div>
+              <div class="rec-kpi"><span class="rec-kpi-label">% facturación recurrentes</span><span class="rec-kpi-value">{recurrencia.pctFacturacionRecurrentes.toFixed(1)}%</span><span class="rec-kpi-sub">{formatCurrency(recurrencia.facturacionRecurrentes)}</span></div>
+              <div class="rec-kpi"><span class="rec-kpi-label">Intervalo promedio</span><span class="rec-kpi-value">{recurrencia.intervaloPromedio != null ? recurrencia.intervaloPromedio.toFixed(1) + ' d' : '—'}</span><span class="rec-kpi-sub">{recurrencia.intervalosCount} intervalos</span></div>
+            </div>
+            <p class="rec-interpretacion">{recurrencia.interpretacion}</p>
+            {#snippet details()}
+              <div class="data-block">
+                <h4>Top 10 clientes recurrentes</h4>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead><tr><th>Cliente</th><th class="num">Compras</th><th class="num">Facturas</th><th class="num">Facturación</th><th class="num">Ticket prom.</th><th class="num">Última</th></tr></thead>
+                    <tbody>
+                      {#each recurrencia.topRecurrentes.slice(0, 10) as c (c.cliente)}
+                        <tr><td>{c.cliente}</td><td class="num">{c.compras}</td><td class="num">{c.facturas}</td><td class="num">{formatCurrency(c.facturacion)}</td><td class="num">{formatCurrency(c.ticketProm)}</td><td class="num">{formatFechaMs(c.ultima)}</td></tr>
+                      {:else}<tr><td colspan="6" class="muted">Sin clientes recurrentes en el período.</td></tr>{/each}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            {/snippet}
+          </SectionPanel>
+        {/if}
+      {:else if activeTab === 'entregas'}
+        {#if entregasLoading && !entregasLoaded}
+          {@render emptyState('Cargando tiempos de entrega…')}
+        {:else if entregasError && !entregasLoaded}
+          <div class="panel-card" style="padding:1rem"><p class="panel-sub">No se pudieron cargar las entregas: {entregasError}</p><button type="button" class="btn btn-sm btn-primary" onclick={() => loadEntregas(true)}>Reintentar</button></div>
+        {:else}
+          <HeroPanel eyebrow="Tiempos de entrega" periodLabel={`${fmtFechaInput(startDate)} – ${fmtFechaInput(endDate)}`}>
+            <p class="hero-kicker">Pedidos entregados en 7 días o menos</p>
+            <div class="hero-number">
+              {#if entregasKpi.n > 0}<AnimatedNumber value={entregasKpi.pctLe7} format={(n) => fmtPct(n, 1)} delay={40} />{:else}—{/if}
+            </div>
+            <div class="hero-context">
+              {#if entregasKpi.n > 0 && entregasPrev}<TrendPill delta={entregasKpi.pctLe7 - entregasPrev.pctLe7} unit="pp" goodWhen="up" size="md" />{/if}
+              <span>
+                {#if entregasPrev}vs. {fmtPct(entregasPrev.pctLe7)} del período anterior{:else}sin período anterior comparable{/if}
+              </span>
+            </div>
+            <p class="hero-note">
+              {#if entregasKpi.n > 0}
+                {fmtInt(entregasKpi.le7)} de {fmtInt(entregasKpi.n)} pedidos entregados · promedio {fmtDays(entregasKpi.prom)} · {fmtInt(entregasKpi.pendientes)} pendientes de entrega.
+              {:else}
+                No hay entregas registradas en este rango. Probá ampliar las fechas.
+              {/if}
+            </p>
+            {#snippet viz()}
+              <div class="hero-donut">
+                <DonutRing segments={entregasDonut} size={172} thickness={18} centerValue={entregasKpi.n > 0 ? fmtInt(entregasKpi.n) : '—'} centerLabel="entregas" ariaLabel="Distribución de demoras" />
+                <ul class="mini-legend">
+                  {#each entregasBuckets as b, i (b.label)}
+                    <li><span class="legend-dot" style:--dot={TIPO_COLORS_LIST[i % TIPO_COLORS_LIST.length]}></span><span class="legend-label">{b.label}</span><span class="legend-val">{fmtPct(b.pct, 0)}</span></li>
+                  {/each}
+                </ul>
+              </div>
+            {/snippet}
+          </HeroPanel>
+
+          <div class="stats-cards">
+            <StatCard label="Promedio de entrega" value={entregasKpi.prom ?? 0} format={(n) => (entregasKpi.prom == null ? '—' : fmtDays(n))} delta={entregasPrev && entregasKpi.prom != null ? entregasKpi.prom - entregasPrev.prom : null} deltaGood="down" deltaUnit="dias" sub="{fmtInt(entregasKpi.n)} entregas analizadas" accent="var(--st-blue)" delay={40} />
+            <StatCard label="Pedido típico (mediana)" value={entregasKpi.med ?? 0} format={(n) => (entregasKpi.med == null ? '—' : fmtDays(n))} sub="La mitad de los pedidos tardó menos que esto" accent="var(--st-teal)" delay={90} />
+            <StatCard label="Peor 10% (p90)" value={entregasKpi.p90 ?? 0} format={(n) => (entregasKpi.p90 == null ? '—' : fmtDays(n, 0))} sub="9 de cada 10 pedidos se entregaron antes" accent="var(--st-amber)" delay={140} />
+            <StatCard label="Entregas > 30 días" value={entregasKpi.gt30} format={fmtInt} sub="{entregasKpi.n > 0 ? fmtPct((entregasKpi.gt30 / entregasKpi.n) * 100, 1) : '—'} del total · {fmtInt(entregasKpi.pendientes)} pendientes" accent="var(--st-red)" delay={190} />
+          </div>
+
+          <div class="grid-2">
+            <SectionPanel title="Distribución de demoras"
+              sub={entregasKpi.n > 0 ? `${fmtInt(entregasKpi.n)} entregas en el período; ${fmtPct(entregasKpi.pctLe7, 1)} llegaron en 7 días o menos.` : 'Sin entregas para distribuir.'}
+              delay={220} detailsLabel="Ver entregas por rango, tipo y factura">
+              <BarList items={entregasBuckets.map((b, i) => ({ label: b.label, value: b.n, sub: `${fmtPct(b.pct, 1)} de las entregas`, color: TIPO_COLORS_LIST[i % TIPO_COLORS_LIST.length] }))} format={fmtInt} emptyText="Sin entregas en el período." />
+              {#if entregasTipos.some(t => t.facturas > 0)}
+                <div class="type-strip">
+                  <span class="type-strip-title">Por tipo de pedido</span>
+                  <ul>
+                    {#each entregasTipos as t, i (t.key)}
+                      {#if t.facturas > 0}
+                        <li><span class="legend-dot" style:--dot={TIPO_COLORS_LIST[i % TIPO_COLORS_LIST.length]}></span><span>{t.label}</span><strong>{t.prom != null ? fmtDays(t.prom, 1) : '—'}</strong><span class="muted">({fmtInt(t.facturas)})</span></li>
+                      {/if}
+                    {/each}
+                  </ul>
+                </div>
+              {/if}
+              {#snippet details()}
+                <div class="detail-stack">
+                  <div class="data-block">
+                    <h4>Entregas por rango</h4>
+                    <div class="table-scroll">
+                      <table class="data-table">
+                        <thead><tr><th>Rango</th><th class="num">Entregas</th><th class="num">% del total</th></tr></thead>
+                        <tbody>{#each entregasBuckets as b, i (b.label)}<tr><td><span class="table-tag"><i style:background={TIPO_COLORS_LIST[i % TIPO_COLORS_LIST.length]}></i>{b.label}</span></td><td class="num">{fmtInt(b.n)}</td><td class="num">{fmtPct(b.pct, 1)}</td></tr>{/each}</tbody>
+                      </table>
+                    </div>
+                  </div>
+                  <div class="data-block">
+                    <h4>Promedio por tipo de pedido y ajustes</h4>
+                    <div class="table-scroll">
+                      <table class="data-table">
+                        <thead><tr><th>Tipo</th><th class="num">Facturas</th><th class="num">Solo</th><th class="num">Prom.</th><th class="num">Mediana</th><th class="num">P90</th><th></th></tr></thead>
+                        <tbody>
+                          {#each entregasTipos as t (t.key)}
+                            <tr>
+                              <td>{t.label}</td><td class="num">{fmtInt(t.facturas)}</td><td class="num">{fmtInt(t.solo)}</td><td class="num">{t.prom != null ? fmtDays(t.prom) : '—'}</td><td class="num">{t.med != null ? fmtDays(t.med) : '—'}</td><td class="num">{t.p90 != null ? fmtDays(t.p90, 0) : '—'}</td>
+                              <td>{#if t.detalle.length > 0}<button type="button" class="chip" onclick={() => (tiposExpand = { ...tiposExpand, [t.key]: !tiposExpand[t.key] })}>{tiposExpand[t.key] ? 'Ocultar' : 'Ajustar'}</button>{/if}</td>
+                            </tr>
+                            {#if tiposExpand[t.key]}
+                              {#each t.detalle as d (d.key)}
+                                <tr class="tipo-detalle-row">
+                                  <td class="tipo-sub">{d.display}{#if d.quitado} <em>(fuera del cálculo)</em>{/if}</td>
+                                  <td class="num">{fmtInt(d.facturas)}</td><td class="num">{fmtInt(d.unidades)} u.</td><td class="num">{d.prom != null ? fmtDays(d.prom) : '—'}</td><td class="num">{d.med != null ? fmtDays(d.med) : '—'}</td>
+                                  <td colspan="2">
+                                    <select class="mini-sel" value={valorSubgrupo(d.key, d.auto)} onchange={(e) => cambiarSubgrupo(d.key, (e.currentTarget as HTMLSelectElement).value, d.auto)} aria-label="Mover subgrupo">
+                                      {#each TIPOS_PEDIDO as tp (tp.key)}<option value={tp.key}>{tp.label}</option>{/each}
+                                      <option value="__quitar">Quitar del cálculo</option>
+                                    </select>
+                                    {#if tiposOverrides[d.key] !== undefined}<button type="button" class="chip" onclick={() => revertirSubgrupo(d.key)}>↩ Auto</button>{/if}
+                                  </td>
+                                </tr>
+                              {/each}
+                            {/if}
+                          {/each}
+                        </tbody>
+                      </table>
+                    </div>
+                    <p class="table-note">Cada ítem se clasifica por tipo. En <strong>Ajustar</strong> podés mover un subgrupo a otro tipo o quitarlo del cálculo; se guarda en esta máquina.</p>
+                  </div>
+                  {#if entregasMensual.length > 0}
+                    <div class="data-block">
+                      <h4>Promedio mensual (por fecha de entrega)</h4>
+                      <div class="table-scroll">
+                        <table class="data-table">
+                          <thead><tr><th>Mes</th><th class="num">Entregas</th><th class="num">Promedio</th><th class="num">Mediana</th></tr></thead>
+                          <tbody>{#each entregasMensual as m (m.key)}<tr><td>{m.label}</td><td class="num">{fmtInt(m.n)}</td><td class="num">{m.prom != null ? fmtDays(m.prom) : '—'}</td><td class="num">{m.med != null ? fmtDays(m.med) : '—'}</td></tr>{/each}</tbody>
+                        </table>
+                      </div>
+                    </div>
+                  {/if}
+                  <div class="data-block">
+                    <h4>Entregas por factura ({fmtInt(entregasRows.length)})</h4>
+                    <div class="table-scroll">
+                      <table class="data-table">
+                        <thead><tr><th>Factura</th><th>Cliente</th><th>Facturada</th><th>Entregada</th><th class="num">Días</th></tr></thead>
+                        <tbody>
+                          {#each entregasRows.slice(0, 80) as r (r.id)}
+                            <tr><td class="mono">{r.numero}</td><td>{r.cliente}</td><td>{r.fecha}</td><td>{r.entregado}</td><td class="num">{r.dias != null ? fmtDays(r.dias) : '—'}</td></tr>
+                          {:else}<tr><td colspan="5" class="muted">Sin entregas en el período.</td></tr>{/each}
+                        </tbody>
+                      </table>
+                    </div>
+                    {#if entregasRows.length > 80}<p class="table-note">Mostrando las 80 entregas más recientes de {fmtInt(entregasRows.length)}.</p>{/if}
+                  </div>
+                </div>
+              {/snippet}
+            </SectionPanel>
+
+            <SectionPanel title="Productos que más demoran" sub="Promedio de días desde la factura hasta la entrega." delay={280} detailsLabel="Ver tabla detallada por producto">
+              <div class="filter-row">
+                <label class="field search-field"><span class="sr-only">Buscar producto</span><svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5" /><path d="M13.5 13.5L17 17" /></svg><input type="search" placeholder="Buscar producto…" bind:value={entSearch} /></label>
+                <label class="field inline-field"><span>Mín. facturas</span><input type="number" min="1" value={entregasMinN} oninput={(e) => { entregasMinN = Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 1); onMinNInput(); }} aria-label="Mínimo de facturas" /></label>
+                <div class="seg sm" role="group" aria-label="Ordenar productos">
+                  <button type="button" class:active={entregasSort === 'prom'} onclick={() => setEntregasSort('prom')}>Más lentos</button>
+                  <button type="button" class:active={entregasSort === 'facturas'} onclick={() => setEntregasSort('facturas')}>Más facturados</button>
+                </div>
+              </div>
+              <BarList items={entregasProductosVis.map(p => ({ label: p.display, value: p.prom, sub: `${fmtInt(p.facturas)} facturas · mediana ${fmtDays(p.med)} · p90 ${fmtDays(p.p90, 0)}`, color: 'var(--st-blue)' }))} format={(n) => fmtDays(n)} limit={6} emptyText="Ningún producto cumple con el filtro." />
+              {#if entregasProductosVis.length > 6}<p class="panel-foot">Mostrando 6 de {entregasProductosVis.length} productos · el + muestra la tabla completa.</p>{/if}
+              {#snippet details()}
+                <div class="data-block">
+                  <h4>Detalle por producto ({fmtInt(entregasProductosVis.length)})</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Producto</th><th class="num">Facturas</th><th class="num">Unid.</th><th class="num">Prom.</th><th class="num">Mediana</th><th class="num">P90</th></tr></thead>
+                      <tbody>
+                        {#each entregasProductosVis as p (p.producto)}
+                          <tr><td>{p.display}</td><td class="num">{fmtInt(p.facturas)}</td><td class="num">{fmtInt(p.unidades)}</td><td class="num">{fmtDays(p.prom)}</td><td class="num">{fmtDays(p.med)}</td><td class="num">{fmtDays(p.p90, 0)}</td></tr>
+                        {:else}<tr><td colspan="6" class="muted">Ningún producto cumple con el filtro.</td></tr>{/each}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              {/snippet}
+            </SectionPanel>
+          </div>
+        {/if}
+      {:else if activeTab === 'formas-pago'}
+        {#if pagosLoading && !pagosLoaded}
+          {@render emptyState('Cargando pagos…')}
+        {:else if pagosError && !pagosLoaded}
+          <div class="panel-card" style="padding:1rem"><p class="panel-sub">No se pudieron cargar los pagos: {pagosError}</p><button type="button" class="btn btn-sm btn-primary" onclick={() => loadPagos(true)}>Reintentar</button></div>
+        {:else}
+          <HeroPanel eyebrow="Formas de pago" periodLabel={VENTANA_LABEL[pagoPeriodo === 'all' ? 'all' : pagoPeriodo]}>
+            <p class="hero-kicker">Cobraste en el período</p>
+            <div class="hero-number"><AnimatedNumber value={pagosTotalesPeriodo} format={fmtMoney} delay={40} /></div>
+            <div class="hero-context">
+              <TrendPill delta={pagosDeltas.total} goodWhen="up" size="md" />
+              <span>
+                {#if pagosPrev}vs. {fmtMoney(pagosPrev.total)} del período anterior{:else}sin período anterior comparable{/if}
+              </span>
+            </div>
+            <p class="hero-note">
+              {#if pagosPeriodo.length === 0}
+                No hay pagos registrados en este período.
+              {:else}
+                {fmtInt(pagosPeriodo.length)} pagos de {fmtInt(pagosClientesPeriodo)} clientes · promedio {fmtMoney(pagosPromedioPeriodo)} por pago.
+              {/if}
+            </p>
+            {#snippet viz()}
+              <div class="hero-donut">
+                <DonutRing segments={pagosMetodos} size={172} thickness={17} ariaLabel="Pagos por método">
+                  {#snippet center()}<span class="donut-center-big"><AnimatedNumber value={pagosTotalesPeriodo} format={fmtMoneyCompact} /></span><span class="donut-center-cap">cobrado</span>{/snippet}
+                </DonutRing>
+                <ul class="mini-legend">
+                  {#each pagosMetodos as m (m.key)}<li><span class="legend-dot" style:--dot={m.color}></span><span class="legend-label">{m.label}</span><span class="legend-val">{fmtPct(m.pct, 0)}</span></li>{/each}
+                </ul>
+              </div>
+            {/snippet}
+          </HeroPanel>
+
+          <div class="stats-cards">
+            <StatCard label="Pagos recibidos" value={pagosPeriodo.length} format={fmtInt} delta={pagosDeltas.count} deltaGood="up" sub="en el período seleccionado" accent="var(--st-blue)" delay={40}>
+              {#snippet viz()}<Sparkline values={pagosBuckets.map(b => b.total)} color="var(--st-blue)" variant="bars" height={34} width={220} ariaLabel="Cobranza por mes" />{/snippet}
+            </StatCard>
+            <StatCard label="Promedio por pago" value={pagosPromedioPeriodo} format={fmtMoney} delta={pagosDeltas.promedio} deltaGood="up" sub="Ticket medio cobrado" accent="var(--st-teal)" delay={90} />
+            <StatCard label="Clientes que pagaron" value={pagosClientesPeriodo} format={fmtInt} delta={pagosDeltas.clientes} deltaGood="up" sub="en el período seleccionado" accent="var(--st-violet)" delay={140} />
+            <StatCard label="Método principal" text={pagosPrincipal?.label ?? '—'} sub={pagosPrincipal ? `${fmtPct(pagosPrincipal.pct, 1)} de los pagos · ${fmtMoney(pagosPrincipal.total)}` : 'Sin pagos en el período'} accent={pagosPrincipal?.color ?? 'var(--st-amber)'} delay={190} />
+          </div>
+
+          <SectionPanel title="Cobranza por mes" sub={pagosPeriodo.length ? `Se cobraron ${fmtMoney(pagosTotalesPeriodo)} en ${fmtInt(pagosPeriodo.length)} pagos.` : 'Sin cobranzas en el período.'} delay={220} detailsLabel="Ver cobranza por mes">
+            {#if pagosBuckets.length === 0}
+              {@render emptyState('No hay pagos registrados en este período.')}
+            {:else}
+              <BarChart labels={pagosBuckets.map(b => b.label)} values={pagosBuckets.map(b => b.total)} formatValue={(n, l) => `${l}: ${fmtMoney(n)}`} formatTick={fmtMontoEje} color="var(--st-teal)" ariaLabel="Cobranza por mes" />
+            {/if}
+            {#snippet details()}
+              <div class="data-block">
+                <h4>Cobranza por mes · detalle</h4>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead><tr><th>Mes</th><th class="num">Pagos</th><th class="num">Cobrado</th><th class="num">Promedio</th></tr></thead>
+                    <tbody>
+                      {#each pagosBuckets as b (b.sortKey)}<tr><td>{b.label}</td><td class="num">{fmtInt(b.count)}</td><td class="num">{fmtMoney(b.total)}</td><td class="num">{fmtMoney(b.count ? b.total / b.count : 0)}</td></tr>{:else}<tr><td colspan="4" class="muted">Sin pagos en el período.</td></tr>{/each}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            {/snippet}
+          </SectionPanel>
+
+          <div class="grid-2">
+            <SectionPanel title="Métodos de pago" sub="Participación por cantidad de pagos y monto cobrado." delay={280} detailsLabel="Ver tabla de métodos de pago">
+              {#if pagosMetodos.length === 0}
+                {@render emptyState('Sin pagos en el período.')}
+              {:else}
+                <div class="method-layout">
+                  <DonutRing segments={pagosMetodos} size={172} thickness={17} centerValue={fmtInt(pagosPeriodo.length)} centerLabel="pagos" ariaLabel="Distribución de métodos de pago" />
+                  <ul class="method-legend">
+                    {#each pagosMetodos as m (m.key)}
+                      <li>
+                        <span class="legend-dot" style:--dot={m.color}></span>
+                        <div class="method-copy">
+                          <div class="method-top"><strong>{m.label}</strong><span>{fmtPct(m.pct, 1)}</span></div>
+                          <div class="method-track"><span style:width="{m.pct}%" style:--bar={m.color}></span></div>
+                          <span class="method-sub">{fmtInt(m.count)} pagos · {fmtMoney(m.total)} · {fmtPct(m.pctMonto, 1)} del monto</span>
+                        </div>
+                      </li>
+                    {/each}
+                  </ul>
+                </div>
+              {/if}
+              {#snippet details()}
+                <div class="data-block">
+                  <h4>Pagos por método</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Método</th><th class="num">Pagos</th><th class="num">% pagos</th><th class="num">Monto</th><th class="num">% monto</th></tr></thead>
+                      <tbody>{#each pagosMetodos as m (m.key)}<tr><td><span class="table-tag"><i style:background={m.color}></i>{m.label}</span></td><td class="num">{fmtInt(m.count)}</td><td class="num">{fmtPct(m.pct, 1)}</td><td class="num">{fmtMoney(m.total)}</td><td class="num">{fmtPct(m.pctMonto, 1)}</td></tr>{:else}<tr><td colspan="5" class="muted">Sin pagos en el período.</td></tr>{/each}</tbody>
+                    </table>
+                  </div>
+                </div>
+              {/snippet}
+            </SectionPanel>
+
+            <SectionPanel title="Clientes que más pagaron" sub="Ranking según el filtro de búsqueda y orden." delay={330} detailsLabel="Ver tabla completa de clientes">
+              <div class="filter-row">
+                <label class="field search-field"><span class="sr-only">Buscar cliente</span><svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5" /><path d="M13.5 13.5L17 17" /></svg><input type="search" placeholder="Buscar cliente…" bind:value={pagoQuery} /></label>
+                <label class="field inline-field"><span>Ordenar por</span><select bind:value={pagoSort}><option value="total">Total pagado</option><option value="pagos">Cantidad de pagos</option><option value="ultimo">Último pago</option></select></label>
+              </div>
+              <BarList items={clientesPagoStats.map(c => ({ label: c.cliente, value: c.total, sub: `${fmtInt(c.count)} pagos · último ${formatFechaPago(c.ultimo)}`, color: 'var(--st-blue)' }))} format={fmtMoney} limit={6} emptyText="Ningún cliente coincide con la búsqueda." />
+              {#if clientesPagoStats.length > 6}<p class="panel-foot">Mostrando 6 de {clientesPagoStats.length} clientes filtrados · el + muestra la tabla completa.</p>{/if}
+              {#snippet details()}
+                <div class="data-block">
+                  <h4>Detalle por cliente ({fmtInt(clientesPagoStats.length)})</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Cliente</th><th class="num">Pagos</th><th class="num">Total</th><th class="num">Promedio</th><th>Preferido</th><th class="num">Último pago</th></tr></thead>
+                      <tbody>
+                        {#each clientesPagoStats as c (c.key)}
+                          <tr><td>{c.cliente}</td><td class="num">{fmtInt(c.count)}</td><td class="num">{fmtMoney(c.total)}</td><td class="num">{fmtMoney(c.promedio)}</td><td><span class="table-tag"><i style:background={metodoColor(c.preferido)}></i>{c.preferido}{#if c.mixto} (mixto){/if}</span></td><td class="num">{formatFechaPago(c.ultimo)}</td></tr>
+                        {:else}<tr><td colspan="6" class="muted">Ningún cliente coincide con la búsqueda.</td></tr>{/each}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              {/snippet}
+            </SectionPanel>
+          </div>
+        {/if}
+      {:else if activeTab === 'demanda'}
+        {#if demandaLoading && !demandaLoaded}
+          {@render emptyState('Cargando curva de demanda…')}
+        {:else if demandaError && !demandaLoaded}
+          <div class="panel-card" style="padding:1rem"><p class="panel-sub">No se pudo cargar la demanda: {demandaError}</p><button type="button" class="btn btn-sm btn-primary" onclick={() => loadDemanda(true)}>Reintentar</button></div>
+        {:else if !demandaView || demandaView.sinDatos}
+          {@render emptyState('Sin historial suficiente para proyectar (hacen falta pedidos en semanas anteriores a la actual).')}
+        {:else}
+          <HeroPanel eyebrow="Plan de producción" periodLabel={`${VENTANA_LABEL[demandaVentana]} de historia · próximas ${DEMANDA_HORIZONTE} semanas`}>
+            <p class="hero-kicker">Producí más para la semana del</p>
+            <div class="hero-number">{demandaView.semanasMas[0]?.label ?? '—'}</div>
+            <div class="hero-context">
+              {#if demandaView.semanasMas.length > 0}
+                <span class="action-tag good">Producir más</span>
+                {#if demandaView.semanasMas.length > 1}<span>También: {demandaView.semanasMas.slice(1).map(w => w.label).join(' · ')}</span>{:else}<span>Es la semana con más unidades previstas</span>{/if}
+              {/if}
+            </div>
+            <p class="hero-note">
+              {#if demandaView.topProductos.length > 0}Priorizá {demandaView.topProductos.map(p => p.producto).join(' y ')}.{/if}
+              {#if demandaView.semanasMenos.length > 0} No conviene producir de más las semanas del {demandaView.semanasMenos.map(w => w.label).join(', ')}.{/if}
+            </p>
+            {#snippet viz()}
+              <div class="hero-spark">
+                <div class="hero-spark-head"><span>Próximas {DEMANDA_HORIZONTE} semanas</span><span class="hero-spark-unit">unidades a producir</span></div>
+                <WeekStrip weeks={demandaView.plan.map(w => ({ label: w.label, unidades: w.unidades, accion: w.accion }))} max={demandaView.maxU} ariaLabel="Semanas para producir más, ritmo normal y semanas para frenar" />
+                <div class="hero-spark-foot hero-legend">
+                  <span class="hero-legend-item"><i class="legend-dot" style:--dot="var(--st-green)"></i>Producir más</span>
+                  <span class="hero-legend-item"><i class="legend-dot" style:--dot="var(--st-blue)"></i>Normal</span>
+                  <span class="hero-legend-item"><i class="legend-dot" style:--dot="var(--st-red)"></i>No conviene</span>
+                </div>
+              </div>
+            {/snippet}
+          </HeroPanel>
+
+          <div class="stats-cards">
+            <StatCard label="Semana pico" text={demandaView.semanasMas[0]?.label ?? '—'} sub={demandaView.semanasMas.length ? `~${fmtInt(demandaView.semanasMas[0].unidades)} unidades a producir` : 'Sin semanas con producción prevista'} accent="var(--st-green)" delay={40} />
+            <StatCard label="Semanas para producir más" value={demandaView.semanasMas.length} format={fmtInt} sub={demandaView.semanasMas.length ? `Semanas del ${demandaView.semanasMas.map(w => w.label).join(' · ')}` : 'Sin picos claros'} accent="var(--st-green)" delay={90} />
+            <StatCard label="Semanas para frenar" value={demandaView.semanasMenos.length} format={fmtInt} sub={demandaView.semanasMenos.length ? `Semanas del ${demandaView.semanasMenos.map(w => w.label).join(' · ')}` : 'Demanda estable'} accent="var(--st-red)" delay={140} />
+            <StatCard label="Error estimado" value={demandaView.errorPct ?? 0} format={(n) => (demandaView.errorPct == null ? '—' : `±${fmtPct(n, 0)}`)} sub="Backtest del método · menor es mejor" accent="var(--st-violet)" delay={190} />
+          </div>
+
+          {#if demandaTruncada}<p class="panel-hint">Se alcanzó el tope de {DEMANDA_LIMIT} facturas: la historia puede estar recortada a los pedidos más recientes.</p>{/if}
+
+          <SectionPanel title="Curva de demanda · histórico y pronóstico"
+            sub={`Ventana de ${VENTANA_LABEL[demandaVentana]}: se esperan ~${fmtInt(demandaData?.pedidosProximas12 ?? 0)} pedidos en las próximas ${DEMANDA_HORIZONTE} semanas (${fmtSignedPct(demandaView.dd.deltaPedidosPct ?? 0)} vs. las últimas 12).`}
+            delay={220} detailsLabel="Ver pronóstico semanal de pedidos">
+            {#snippet tools()}
+              <div class="chart-legend" aria-hidden="true"><span><i class="legend-line solid"></i>Real</span><span><i class="legend-line dashed"></i>Pronóstico</span></div>
+            {/snippet}
+            <LineChart labels={demandaView.labels} history={demandaView.histPed} forecast={demandaView.fcPed} bandLow={demandaView.bandLow} bandHigh={demandaView.bandHigh} formatValue={(n) => `${fmtInt(n)} pedidos`} ariaLabel="Histórico y pronóstico de pedidos por semana" />
+            {#snippet details()}
+              <div class="data-block">
+                <h4>Semana a semana · pronóstico</h4>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead><tr><th>Semana</th><th class="num">Pedidos est.</th><th class="num">Rango probable</th><th class="num">Unidades</th></tr></thead>
+                    <tbody>{#each demandaView.fc as w (w.key)}<tr><td>{w.label}</td><td class="num">{fmtInt(w.pedidos)}</td><td class="num">{fmtInt(w.pedidosLow)} – {fmtInt(w.pedidosHigh)}</td><td class="num">{fmtInt(w.unidades)}</td></tr>{/each}</tbody>
+                  </table>
+                </div>
+                <p class="table-note">La banda naranja del gráfico es el rango probable según el error histórico del backtest. Método: {demandaView.dd.metodoPedidos}.</p>
+              </div>
+            {/snippet}
+          </SectionPanel>
+
+          <SectionPanel title="Unidades por tipo de pedido"
+            sub={`Cada tipo se pronostica por separado (${demandaView.dd.metodoUnidades}). Próximas 4 semanas: ${demandaView.tipos4.map(t => `${t.label} ~${fmtInt(t.unidades)}`).join(' · ')}.`}
+            delay={250} detailsLabel="Ver tabla de unidades por tipo">
+            <MultiLineChart labels={demandaView.labels} histCount={demandaView.histN} series={demandaView.tiposSeries.map(t => ({ label: t.label, color: t.color, hist: t.hist, fc: t.fc }))} formatValue={(n) => `${fmtInt(n)} u.`} ariaLabel="Unidades por tipo de pedido: histórico y pronóstico" />
+            {#snippet details()}
+              <div class="data-block">
+                <h4>Unidades por tipo de pedido</h4>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead><tr><th>Tipo</th><th class="num">Últimas 4 sem</th><th class="num">Próx. 4 sem</th><th class="num">Próx. 12 sem</th><th class="num">% 12 sem</th></tr></thead>
+                    <tbody>{#each demandaView.tiposSeries as t (t.key)}<tr><td><span class="table-tag"><i style:background={t.color}></i>{t.label}</span></td><td class="num">{fmtInt(t.hist4)}</td><td class="num">{fmtInt(t.fc4)}</td><td class="num">{fmtInt(t.fc12)}</td><td class="num">{fmtPct(t.pct12, 1)}</td></tr>{/each}</tbody>
+                  </table>
+                </div>
+              </div>
+            {/snippet}
+          </SectionPanel>
+
+          <SectionPanel title="Productos que más se van a mover (top 10)"
+            sub={`Productos exactos con mayor producción proyectada para las próximas ${DEMANDA_HORIZONTE} semanas. Línea sólida = historia; punteada = pronóstico.`}
+            delay={280} detailsLabel="Ver tabla del top 10 de productos">
+            {#if demandaView.topProductosSeries.length === 0}
+              {@render emptyState('Ningún producto tiene historia suficiente para pronosticar (mínimo 10 unidades en ≥3 semanas).')}
+            {:else}
+              <MultiLineChart labels={demandaView.labels} histCount={demandaView.histN} series={demandaView.topProductosSeries.map(p => ({ label: p.producto, color: p.color, hist: p.hist, fc: p.fc }))} height={300} formatValue={(n) => `${fmtInt(n)} u.`} ariaLabel="Productos que más se van a mover: histórico y pronóstico top 10" />
+            {/if}
+            {#snippet details()}
+              <div class="data-block">
+                <h4>Top 10 de productos · historia y pronóstico</h4>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead><tr><th>Producto</th><th>Tipo</th><th class="num">Últimas 4 sem</th><th class="num">Próx. 4 sem</th><th class="num">Próx. 12 sem</th><th class="num">Variación</th></tr></thead>
+                    <tbody>
+                      {#each demandaView.topProductosSeries as p (p.producto)}
+                        <tr><td><span class="table-tag"><i style:background={p.color}></i>{p.producto}</span></td><td>{TIPO_COLOR[p.categoria] ? (TIPOS_PEDIDO.find(t => t.key === p.categoria)?.label ?? p.categoria) : p.categoria}</td><td class="num">{fmtInt(p.hist4)}</td><td class="num">{fmtInt(p.fc4)}</td><td class="num">{fmtInt(p.fc12)}</td><td class="num">{p.deltaPct != null ? fmtSignedPct(p.deltaPct) : '—'}</td></tr>
+                      {:else}<tr><td colspan="6" class="muted">Sin productos elegibles.</td></tr>{/each}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            {/snippet}
+          </SectionPanel>
+
+          <SectionPanel title={`Plan de producción · próximas ${DEMANDA_HORIZONTE} semanas`} sub="Unidades a producir por semana: empujá las semanas verdes y frená en las rojas." delay={310} detailsLabel="Ver plan semanal de producción">
+            <div class="plan-legend" aria-hidden="true">
+              <span><i class="legend-dot" style:--dot="var(--st-green)"></i>Producir más</span>
+              <span><i class="legend-dot" style:--dot="var(--st-blue)"></i>Ritmo normal</span>
+              <span><i class="legend-dot" style:--dot="var(--st-red)"></i>No conviene producir de más</span>
+            </div>
+            <BarChart labels={demandaView.plan.map(w => w.label)} values={demandaView.plan.map(w => w.unidades)} colors={demandaView.plan.map(w => ACCION_COLOR[w.accion])} formatValue={(n, l) => `${l}: ${fmtInt(n)} u.`} formatTick={(n) => `${fmtInt(n)} u.`} ariaLabel="Unidades a producir por semana según el plan" />
+            {#snippet details()}
+              <div class="data-block">
+                <h4>Plan semanal de producción</h4>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead><tr><th>Semana del</th><th>Acción</th><th class="num">Unidades a producir</th><th class="num">Vs. promedio</th><th class="num">Pedidos est.</th></tr></thead>
+                    <tbody>
+                      {#each demandaView.plan as w (w.key)}
+                        <tr><td>{w.label}</td><td><span class="table-tag"><i style:background={ACCION_COLOR[w.accion]}></i>{ACCION_LABEL[w.accion]}</span></td><td class="num">{fmtInt(w.unidades)}</td><td class="num">{demandaView.promU > 0 ? fmtSignedPct(((w.unidades - demandaView.promU) / demandaView.promU) * 100) : '—'}</td><td class="num">{fmtInt(w.pedidos)}</td></tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+                <p class="table-note">Semanas verdes: las 3 con más unidades previstas. Semanas rojas: las 3 con menos. El resto mantiene ritmo normal.</p>
+              </div>
+            {/snippet}
+          </SectionPanel>
+
+          <div class="grid-2">
+            <SectionPanel title="Producir más en estas semanas" sub="Las 3 semanas con más unidades previstas. Adelantá stock y coordiná entregas." delay={340} detailsLabel="Ver detalle de semanas para producir más">
+              {#if demandaView.semanasMas.length === 0}
+                {@render emptyState('No hay semanas con pico claro en este rango.')}
+              {:else}
+                <BarList items={demandaView.semanasMas.map(w => ({ label: `Semana del ${w.label}`, value: w.unidades, sub: demandaView.topProductos.length ? `Priorizá: ${demandaView.topProductos.map(p => p.producto).join(' · ')}` : 'Producí de más', color: 'var(--st-green)' }))} format={(n) => `~${fmtInt(n)} u.`} max={demandaView.maxU} />
+                <p class="panel-foot">El botón + muestra el detalle de estas semanas.</p>
+              {/if}
+              {#snippet details()}
+                <div class="data-block">
+                  <h4>Semanas para producir más</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Semana del</th><th class="num">Unidades a producir</th><th>Productos a priorizar</th></tr></thead>
+                      <tbody>{#each demandaView.semanasMas as w (w.key)}<tr><td>{w.label}</td><td class="num">{fmtInt(w.unidades)}</td><td>{demandaView.topProductos.map(p => p.producto).join(' · ') || '—'}</td></tr>{:else}<tr><td colspan="3" class="muted">Sin semanas con pico claro.</td></tr>{/each}</tbody>
+                    </table>
+                  </div>
+                </div>
+              {/snippet}
+            </SectionPanel>
+
+            <SectionPanel title="No conviene producir de más" sub="Las 3 semanas con menos demanda prevista. Evitá acumular stock y aprovechá para terminaciones o pedidos especiales." delay={380} detailsLabel="Ver detalle de semanas para frenar">
+              {#if demandaView.semanasMenos.length === 0}
+                {@render emptyState('No hay semanas flojas claras: la demanda se mantiene estable.')}
+              {:else}
+                <BarList items={demandaView.semanasMenos.map(w => ({ label: `Semana del ${w.label}`, value: w.unidades, sub: demandaView.promU > 0 ? `${fmtPct(Math.max(0, (1 - w.unidades / demandaView.promU) * 100), 0)} por debajo del promedio semanal` : 'Ritmo bajo de producción', color: 'var(--st-red)' }))} format={(n) => `~${fmtInt(n)} u.`} max={demandaView.maxU} />
+                <p class="panel-foot">Barras más cortas = semanas con menos unidades previstas.</p>
+              {/if}
+              {#snippet details()}
+                <div class="data-block">
+                  <h4>Semanas para frenar</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Semana del</th><th class="num">Unidades a producir</th><th class="num">Vs. promedio</th></tr></thead>
+                      <tbody>{#each demandaView.semanasMenos as w (w.key)}<tr><td>{w.label}</td><td class="num">{fmtInt(w.unidades)}</td><td class="num">{demandaView.promU > 0 ? fmtSignedPct(((w.unidades - demandaView.promU) / demandaView.promU) * 100) : '—'}</td></tr>{:else}<tr><td colspan="3" class="muted">Sin semanas flojas claras.</td></tr>{/each}</tbody>
+                    </table>
+                  </div>
+                </div>
+              {/snippet}
+            </SectionPanel>
+          </div>
+
+          <div class="grid-2">
+            <SectionPanel title="Productos a priorizar" sub="Los que más unidades van a necesitar en las próximas 12 semanas." delay={420} detailsLabel="Ver tabla de productos a priorizar">
+              <div class="filter-row">
+                <label class="field search-field"><span class="sr-only">Buscar producto</span><svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5" /><path d="M13.5 13.5L17 17" /></svg><input type="search" placeholder="Buscar producto…" bind:value={demSearch} /></label>
+              </div>
+              <BarList items={demandaView.productosFiltrados.map(p => ({ label: p.producto, value: p.forecast12, sub: `${fmtPct(p.participacion, 1)} de lo que vas a producir${p.deltaPct != null ? ` · ${fmtSignedPct(p.deltaPct)} vs. últimas 12 sem` : ''}`, color: p.color }))} format={(n) => `~${fmtInt(n)} u.`} limit={6} emptyText="Ningún producto coincide con la búsqueda." />
+              {#if demandaView.productosFiltrados.length > 6}<p class="panel-foot">Mostrando 6 de {demandaView.productosFiltrados.length} productos filtrados · el + muestra la tabla completa.</p>{/if}
+              {#snippet details()}
+                <div class="data-block">
+                  <h4>Productos a priorizar ({fmtInt(demandaView.productosFiltrados.length)})</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Producto</th><th class="num">Unid. hist. 12 sem</th><th class="num">A producir 12 sem</th><th class="num">Variación</th><th class="num">Participación</th></tr></thead>
+                      <tbody>{#each demandaView.productosFiltrados as p (p.producto)}<tr><td>{p.producto}</td><td class="num">{fmtInt(p.unidadesPeriodo)}</td><td class="num">{fmtInt(p.forecast12)}</td><td class="num">{p.deltaPct != null ? fmtSignedPct(p.deltaPct) : '—'}</td><td class="num">{fmtPct(p.participacion, 1)}</td></tr>{:else}<tr><td colspan="5" class="muted">Sin productos para mostrar.</td></tr>{/each}</tbody>
+                    </table>
+                  </div>
+                </div>
+              {/snippet}
+            </SectionPanel>
+
+            <SectionPanel title="Mix por tipo · próximas 4 semanas" sub="Participación estimada según el pronóstico por tipo." delay={460} detailsLabel="Ver tabla del mix por tipo">
+              <BarList items={demandaView.tipos4.map(t => ({ label: t.label, value: t.unidades, sub: `${fmtPct(t.pct, 0)} de las unidades pronosticadas`, color: t.color }))} format={(n) => `~${fmtInt(n)} u.`} emptyText="Sin unidades para estimar el mix." />
+              <p class="panel-foot">Sobre ~{fmtInt(demandaView.totalTipos4)} unidades estimadas para las próximas 4 semanas.</p>
+              {#snippet details()}
+                <div class="data-block">
+                  <h4>Mix por tipo · próximas 4 semanas</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Tipo</th><th class="num">Unidades est.</th><th class="num">% del mix</th></tr></thead>
+                      <tbody>{#each demandaView.tipos4 as t (t.key)}<tr><td><span class="table-tag"><i style:background={t.color}></i>{t.label}</span></td><td class="num">{fmtInt(t.unidades)}</td><td class="num">{fmtPct(t.pct, 1)}</td></tr>{:else}<tr><td colspan="3" class="muted">Sin unidades para estimar el mix.</td></tr>{/each}</tbody>
+                    </table>
+                  </div>
+                </div>
+              {/snippet}
+            </SectionPanel>
+          </div>
+        {/if}
+      {:else if activeTab === 'ciclo'}
+        <HeroPanel eyebrow="Ciclo de compra" periodLabel={VENTANA_LABEL[cicloPeriodo]}>
+          <p class="hero-kicker">Cada cuánto te compra un cliente típico</p>
+          <div class="hero-number">
+            {#if cicloData.intervaloMediana != null}<AnimatedNumber value={cicloData.intervaloMediana} format={(n) => `${Math.round(n)} d`} delay={40} />{:else}—{/if}
+          </div>
+          <div class="hero-context">
+            <span>
+              {#if cicloData.intervalosN > 0}mediana de {fmtInt(cicloData.intervalosN)} intervalos cerrados en el período{:else}sin intervalos cerrados en este período{/if}
+            </span>
+          </div>
+          <p class="hero-note">
+            {#if cicloData.clientesActivosPeriodo === 0}
+              No hay clientes con compras confirmadas en este período.
+            {:else}
+              {fmtInt(cicloData.clientesConCiclo)} de {fmtInt(cicloData.clientesActivosPeriodo)} clientes activos tienen ciclo definido · promedio {fmtDays(cicloData.intervaloPromedio)} · 90% de los ciclos entre {fmtDays(cicloData.p10, 0)} y {fmtDays(cicloData.p90, 0)}.
+            {/if}
+          </p>
+          {#snippet viz()}
+            <div class="hero-donut">
+              <DonutRing segments={cicloView.segmentos} size={172} thickness={17} centerValue={fmtInt(cicloData.clientesActivosPeriodo)} centerLabel="clientes activos" ariaLabel="Clientes por segmento de ciclo" />
+              <ul class="mini-legend">
+                {#each cicloView.segmentos as s (s.label)}<li><span class="legend-dot" style:--dot={s.color}></span><span class="legend-label">{s.label}</span><span class="legend-val">{fmtInt(s.value)} · {fmtPct(pctDe(s.value, cicloData.clientesActivosPeriodo), 0)}</span></li>{/each}
+              </ul>
+            </div>
+          {/snippet}
+        </HeroPanel>
+
+        <div class="stats-cards">
+          <StatCard label="Intervalos ≤ 30 días" value={cicloData.pctLe30} format={(n) => fmtPct(n, 1)} sub="{fmtInt(cicloData.intervalosN)} intervalos cerrados en el período" accent="var(--st-blue)" delay={40} />
+          <StatCard label="Rango típico (p10–p90)" text={cicloData.p10 != null && cicloData.p90 != null ? `${Math.round(cicloData.p10)}–${Math.round(cicloData.p90)} d` : '—'} sub="90% de los ciclos caen dentro de este rango" accent="var(--st-teal)" delay={90} />
+          <StatCard label="Por vencer" value={cicloData.porVencerN} format={fmtInt} sub="{formatCurrency(cicloData.facturacionPorVencer)} facturados en el período" accent="var(--st-amber)" delay={140} />
+          <StatCard label="Vencidos" value={cicloData.vencidosN} format={fmtInt} sub="{formatCurrency(cicloData.facturacionVencidos)} facturados en el período" accent="var(--st-red)" delay={190} />
+        </div>
+
+        <div class="grid-2">
+          <SectionPanel title="Duración de los ciclos" sub={cicloData.intervalosN > 0 ? 'Intervalos entre compras consecutivas cerrados en el período.' : 'Sin intervalos cerrados en el período.'} delay={220} detailsLabel="Ver intervalos y evolución">
+            {#if cicloData.intervalosN === 0}
+              {@render emptyState('Sin intervalos cerrados en este período. Probá un período más amplio.')}
+            {:else}
+              <BarList items={cicloView.buckets.map(b => ({ label: b.label, value: b.n, sub: `${fmtPct(b.pct, 1)} de los intervalos`, color: b.color }))} format={fmtInt} />
+              <p class="panel-foot">Mediana {fmtDays(cicloData.intervaloMediana, 0)} · promedio {fmtDays(cicloData.intervaloPromedio)} · p10–p90: {fmtDays(cicloData.p10, 0)}–{fmtDays(cicloData.p90, 0)}.</p>
+            {/if}
+            {#snippet details()}
+              <div class="detail-stack">
+                <div class="data-block">
+                  <h4>Intervalos por rango</h4>
+                  <div class="table-scroll">
+                    <table class="data-table">
+                      <thead><tr><th>Rango</th><th class="num">Intervalos</th><th class="num">% del total</th></tr></thead>
+                      <tbody>{#each cicloView.buckets as b (b.label)}<tr><td><span class="table-tag"><i style:background={b.color}></i>{b.label}</span></td><td class="num">{fmtInt(b.n)}</td><td class="num">{fmtPct(b.pct, 1)}</td></tr>{/each}</tbody>
+                    </table>
+                  </div>
+                </div>
+                {#if cicloData.evolucion.length > 0}
+                  <div class="data-block">
+                    <h4>Evolución del intervalo típico</h4>
+                    <div class="table-scroll">
+                      <table class="data-table">
+                        <thead><tr><th>Mes</th><th class="num">Intervalos</th><th class="num">Mediana</th></tr></thead>
+                        <tbody>{#each cicloData.evolucion as e (e.key)}<tr><td>{e.label}</td><td class="num">{fmtInt(e.n)}</td><td class="num">{fmtDays(e.mediana, 0)}</td></tr>{/each}</tbody>
+                      </table>
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            {/snippet}
+          </SectionPanel>
+
+          <SectionPanel title="Clientes por estado" sub="Prioridad según cuánto pasó desde su última compra versus su ciclo típico." delay={280} detailsLabel="Ver tabla completa de clientes y ciclo">
+            <div class="filter-row">
+              <label class="field search-field"><span class="sr-only">Buscar cliente</span><svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5" /><path d="M13.5 13.5L17 17" /></svg><input type="search" placeholder="Buscar cliente…" bind:value={cicloQuery} /></label>
+            </div>
+            <div class="chip-row" role="group" aria-label="Filtrar por estado">
+              <button type="button" class="chip" class:active={cicloFiltro === 'todos'} onclick={() => (cicloFiltro = 'todos')}>Todos <span class="chip-count">{cicloView.counts['todos'] ?? 0}</span></button>
+              {#each [['al-dia', 'Al día'], ['por-vencer', 'Por vencer'], ['vencido', 'Vencidos'], ['sin-ciclo', 'Única compra']] as [id, label] (id)}
+                <button type="button" class="chip" class:active={cicloFiltro === id} onclick={() => (cicloFiltro = id as CicloFiltro)}>{label} <span class="chip-count">{cicloView.counts[id] ?? 0}</span></button>
+              {/each}
+            </div>
+            {#if cicloClientesVis.length === 0}
+              {@render emptyState('Ningún cliente coincide con el filtro.')}
+            {:else}
+              <ul class="client-list">
+                {#each cicloClientesVis.slice(0, 6) as c (c.clienteId)}
+                  <li class="client-row">
+                    <div class="client-line">
+                      <span class="client-name" title={c.nombre}>{c.nombre}</span>
+                      <span class="estado-pill-wrap">
+                        <span class="estado-pill" style:--estado={CICLO_ESTADO_COLOR[c.estado]}>{CICLO_ESTADO_LABEL[c.estado]}</span>
+                        <button type="button" class="chip" onclick={() => abrirRevisarDuplicado(c.clienteId)} title="¿Creés que este cliente tiene una copia? Revisá">Revisar</button>
+                      </span>
+                    </div>
+                    <div class="client-track" aria-hidden="true"><span class="client-fill" style:width="{progresoCiclo(c)}%" style:--estado={CICLO_ESTADO_COLOR[c.estado]}></span></div>
+                    <div class="client-sub">
+                      {#if c.tipico != null}
+                        Compra cada {fmtDays(c.tipico, 0)} · hace {fmtInt(c.diasDesdeUltima)} d · {fmtInt(c.comprasPeriodo)} {c.comprasPeriodo === 1 ? 'compra' : 'compras'} en el período · {formatCurrency(c.facturacionPeriodo)}
+                      {:else}
+                        {fmtInt(c.comprasPeriodo)} {c.comprasPeriodo === 1 ? 'compra' : 'compras'} en el período · sin ciclo definido · {formatCurrency(c.facturacionPeriodo)}
+                      {/if}
+                    </div>
+                  </li>
+                {/each}
+              </ul>
+              {#if cicloClientesVis.length > 6}<p class="panel-foot">Mostrando 6 de {cicloClientesVis.length} clientes filtrados · el + muestra la tabla completa.</p>{/if}
+            {/if}
+            {#snippet details()}
+              <div class="data-block">
+                <h4>Clientes y ciclo de compra ({cicloClientesVis.length})</h4>
+                <div class="table-scroll">
+                  <table class="data-table">
+                    <thead><tr><th>Cliente</th><th>Estado</th><th class="num">Compras</th><th class="num">Última</th><th class="num">Días desde</th><th class="num">Típico</th><th class="num">Próx. esperada</th><th class="num">Facturado</th><th></th></tr></thead>
+                    <tbody>
+                      {#each cicloClientesVis.slice(0, 150) as c (c.clienteId)}
+                        <tr>
+                          <td>{c.nombre}</td>
+                          <td><span class="table-tag"><i style:background={CICLO_ESTADO_COLOR[c.estado]}></i>{CICLO_ESTADO_LABEL[c.estado]}</span></td>
+                          <td class="num">{fmtInt(c.comprasPeriodo)}</td>
+                          <td class="num">{formatFechaMs(c.ultima)}</td>
+                          <td class="num">{fmtInt(c.diasDesdeUltima)} d{#if c.ratio != null} · {c.ratio.toFixed(1)}×{/if}</td>
+                          <td class="num">{c.tipico != null ? fmtDays(c.tipico, 0) : '—'}</td>
+                          <td class="num">{c.proximaEsperada != null ? formatFechaMs(c.proximaEsperada) : '—'}</td>
+                          <td class="num">{formatCurrency(c.facturacionPeriodo)}</td>
+                          <td><button type="button" class="chip" onclick={() => abrirRevisarDuplicado(c.clienteId)}>Revisar</button></td>
+                        </tr>
+                      {:else}<tr><td colspan="9" class="muted">Ningún cliente coincide con el filtro.</td></tr>{/each}
+                    </tbody>
+                  </table>
+                </div>
+                {#if cicloClientesVis.length > 150}<p class="table-note">Mostrando 150 de {cicloClientesVis.length}: acotá con la búsqueda o el filtro de estado.</p>{/if}
+                <p class="table-note">{cicloData.interpretacion}</p>
+              </div>
+            {/snippet}
+          </SectionPanel>
+        </div>
       {/if}
-    {/if}
-  </div>
+    </div>
+  {/key}
+
   {#if duplicadoCliente}
     <RevisarDuplicadoModal
       cliente={duplicadoCliente}
@@ -2557,127 +2945,8 @@
       ondiscard={descartarDuplicado}
     />
   {/if}
-  {/if}
-  {:else}
-  <!-- ── TAB FORMAS DE PAGO ── -->
-  <div class="fp-toolbar">
-    <div class="rec-seg" role="group" aria-label="Período">
-      <button class:active={pagoPeriodo === '12m'} onclick={() => (pagoPeriodo = '12m')}>12 meses</button>
-      <button class:active={pagoPeriodo === '24m'} onclick={() => (pagoPeriodo = '24m')}>24 meses</button>
-      <button class:active={pagoPeriodo === 'all'} onclick={() => (pagoPeriodo = 'all')}>Toda la historia</button>
-    </div>
-    <input
-      class="fp-search"
-      type="search"
-      placeholder="Buscar cliente…"
-      aria-label="Buscar cliente"
-      bind:value={pagoQuery}
-    />
-    <div class="rec-seg" role="group" aria-label="Orden">
-      <button class:active={pagoSort === 'total'} onclick={() => (pagoSort = 'total')}>Mayor monto</button>
-      <button class:active={pagoSort === 'pagos'} onclick={() => (pagoSort = 'pagos')}>Más pagos</button>
-      <button class:active={pagoSort === 'ultimo'} onclick={() => (pagoSort = 'ultimo')}>Último pago</button>
-    </div>
-    <button class="btn btn-sm btn-icon" onclick={() => loadPagos(true)} title="Recargar pagos" disabled={pagosLoading}>🔄</button>
-  </div>
 
-  {#if pagosLoading && !pagosLoaded}
-    <div class="chart-empty">Cargando pagos…</div>
-  {:else if pagosError && !pagosLoaded}
-    <div class="chart-empty">⚠️ {pagosError} <button class="btn btn-sm btn-primary" onclick={() => loadPagos(true)}>Reintentar</button></div>
-  {:else}
-    <div class="est-kpis">
-      <div class="kpi-card">
-        <span class="kpi-label">Cobrado</span>
-        <span class="kpi-value">{formatCurrency(pagosTotalesPeriodo)}</span>
-        <span class="kpi-sub">{pagosPeriodo.length} pagos en el período</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Clientes</span>
-        <span class="kpi-value">{pagosClientesPeriodo}</span>
-        <span class="kpi-sub">con pagos en el período</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Promedio por pago</span>
-        <span class="kpi-value">{formatCurrency(pagosPromedioPeriodo)}</span>
-        <span class="kpi-sub">ticket medio</span>
-      </div>
-      {#each metodosPeriodo as m}
-        <div class="kpi-card">
-          <span class="kpi-label">{m.metodo}</span>
-          <span class="kpi-value">{m.pctCount.toFixed(1)}%</span>
-          <span class="kpi-sub">{m.count} pagos · {formatCurrency(m.total)}</span>
-        </div>
-      {/each}
-    </div>
-
-    <div class="est-monthly">
-      <div class="rec-head">
-        <h3>Cómo paga cada cliente</h3>
-        <span class="rec-periodo">{pagosPeriodo.length} pagos · {clientesPagoStats.length} clientes</span>
-      </div>
-      <p class="rec-note">
-        La forma preferente es el método con <strong>más pagos</strong>. Si el top no llega al 60%
-        del total del cliente se marca <strong>mixto</strong>. Se consultan hasta
-        {PAGOS_LIMIT.toLocaleString('es-AR')} pagos (los más recientes).
-      </p>
-      {#if clientesPagoStats.length === 0}
-        <div class="chart-empty">No hay clientes que coincidan con la búsqueda.</div>
-      {:else}
-        <div class="est-table-wrap">
-          <table class="est-table fp-table">
-            <thead>
-              <tr>
-                <th>Cliente</th>
-                <th class="td-r">Pagos</th>
-                <th class="td-r">Total</th>
-                <th class="td-r">Promedio</th>
-                <th class="td-r" title="Cantidad de pagos y % sobre el total del cliente">Efectivo</th>
-                <th class="td-r" title="Cantidad de pagos y % sobre el total del cliente">Transferencia</th>
-                <th>Preferido</th>
-                <th class="td-r">Último pago</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each clientesPagoStats as c}
-                {@const ef = metodoStat(c.metodos, 'Efectivo')}
-                {@const tr = metodoStat(c.metodos, 'Transferencia')}
-                <tr>
-                  <td>{c.cliente}</td>
-                  <td class="td-r">{c.count}</td>
-                  <td class="td-r">{formatCurrency(c.total)}</td>
-                  <td class="td-r">{formatCurrency(c.promedio)}</td>
-                  <td class="td-r">
-                    {#if ef}{ef.count} · {ef.pctCount.toFixed(0)}%{:else}—{/if}
-                  </td>
-                  <td class="td-r">
-                    {#if tr}{tr.count} · {tr.pctCount.toFixed(0)}%{:else}—{/if}
-                  </td>
-                  <td>
-                    <span
-                      class="fp-badge"
-                      class:efectivo={c.preferido === 'Efectivo'}
-                      class:transferencia={c.preferido === 'Transferencia'}
-                      title={c.mixto ? 'Reparto parejo: el método top no llega al 60%' : undefined}
-                    >
-                      {#if c.preferido === 'Efectivo'}💵{:else if c.preferido === 'Transferencia'}🏦{:else}🔀{/if}
-                      {c.preferido}
-                      <span class="fp-pct">{c.preferidoPct.toFixed(0)}%</span>
-                      {#if c.mixto}<span class="fp-mix">mixto</span>{/if}
-                    </span>
-                  </td>
-                  <td class="td-r">{formatFechaPago(c.ultimo)}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
-    </div>
-  {/if}
-  {/if}
-
-  <Modal open={infoModal === 'demanda'} title="Cómo se calcula la curva de demanda" subtitle="Pronóstico semanal de pedidos, unidades por tipo y por producto exacto (12 semanas)." size="lg" onclose={() => (infoModal = null)}>
+<Modal open={infoModal === 'demanda'} title="Cómo se calcula la curva de demanda" subtitle="Pronóstico semanal de pedidos, unidades por tipo y por producto exacto (12 semanas)." size="lg" onclose={() => (infoModal = null)}>
     <div class="info-body">
       <h4>1. Qué se cuenta</h4>
       <ul>
@@ -2689,7 +2958,7 @@
 
       <h4>2. Por tipo y por producto</h4>
       <ul>
-        <li><strong>Por tipo</strong>: cada ítem se clasifica en entelado, sin tela, pintura, rollo u otros por su variante (lienzo/lona/doble/sin tela…) y, si no hay, por palabras clave (rollo, pintura, bastidor).</li>
+        <li><strong>Por tipo</strong>: cada ítem se clasifica en entelado, sin tela, pintura, rollo, tapacanto u otros por su variante (lienzo/lona/doble/sin tela…) y, si no hay, por palabras clave (rollo, pintura, tapacanto, bastidor).</li>
         <li><strong>Por producto exacto</strong>: se usa la descripción <strong>canónica</strong> — si fusionaste productos, los textos viejos se contabilizan en el producto destino (mismo criterio que Top Productos).</li>
         <li>Un producto entra al ranking solo si tiene historia suficiente: <strong>≥10 unidades, ≥3 semanas con venta y ≥8 semanas</strong> desde su primera aparición. El esporádico queda fuera del ranking, pero sigue sumando en los totales por tipo.</li>
       </ul>

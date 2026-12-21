@@ -837,7 +837,7 @@ type TallerAddressEntry = {
           // Nombre canónico genérico: canonicaliza alias/abreviaturas a rule.name
           // ("pi"→"Pintura", "ta"→"Tapacanto", "sin"→"Sin Tela") sin duplicar.
           const rule = pricingRules.find(r => (r.name || '').trim().toLowerCase() === ruleName.toLowerCase());
-          newDesc = buildSuggestionDesc(userQuery, ruleName, rule ?? null);
+          newDesc = buildSuggestionDesc(userQuery, ruleName, rule ?? null, pricingRules);
         } else {
           newDesc = ruleName || sug.description;
         }

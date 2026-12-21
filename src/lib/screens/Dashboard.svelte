@@ -18,6 +18,7 @@
   import Kanban from './Kanban.svelte';
   import Papelera from './Papelera.svelte';
   import MapaClientes from './MapaClientes.svelte';
+  import Seguimiento from './Seguimiento.svelte';
   import AnalisisUSD from './AnalisisUSD.svelte';
   import GastoRapido from './GastoRapido.svelte';
   import Caja from './Caja.svelte';
@@ -284,6 +285,11 @@
       <div class="tab-contents" class:tab-oculto={appStore.currentTab !== 'panel-control'}>
         {#if visitedTabs.has('panel-control')}
           <PanelControl />
+        {/if}
+      </div>
+      <div class="tab-contents" class:tab-oculto={appStore.currentTab !== 'seguimiento'}>
+        {#if visitedTabs.has('seguimiento')}
+          <Seguimiento />
         {/if}
       </div>
       {#if appStore.currentTab === 'ficha-semanal'}

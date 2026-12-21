@@ -5,13 +5,15 @@
   import KanbanScene from './scenes/KanbanScene.svelte'
   import PressScene from './scenes/PressScene.svelte'
   import SharedElementScene from './scenes/SharedElementScene.svelte'
+  import StatsScene from './scenes/StatsScene.svelte'
   import { EASINGS, tuning } from './tuning.svelte.ts'
 
-  let scene = $state<'modal' | 'morph' | 'kanban' | 'press' | 'shared'>('modal')
+  let scene = $state<'stats' | 'modal' | 'morph' | 'kanban' | 'press' | 'shared'>('stats')
   let theme = $state<'light' | 'dark'>('light')
   let copied = $state(false)
 
   const scenes = [
+    { id: 'stats', label: 'Estadísticas' },
     { id: 'modal', label: 'Modales' },
     { id: 'morph', label: 'Morph' },
     { id: 'kanban', label: 'Kanban' },
@@ -114,8 +116,10 @@
 
   <div class="lab-body">
     <main class="stage">
-      <div class="stage-inner">
-        {#if scene === 'modal'}
+      <div class="stage-inner" class:wider={scene === 'stats'}>
+        {#if scene === 'stats'}
+          <StatsScene />
+        {:else if scene === 'modal'}
           <ModalScene />
         {:else if scene === 'morph'}
           <MorphScene />
@@ -278,6 +282,10 @@
   .stage-inner {
     max-width: 64rem;
     margin: 0 auto;
+  }
+
+  .stage-inner.wider {
+    max-width: 74rem;
   }
 
   .panel {

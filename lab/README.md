@@ -18,6 +18,7 @@ Abre `http://localhost:5176`.
 
 | Escena | Qué prueba |
 | --- | --- |
+| **Estadísticas** | Prototipo de la pantalla de estadísticas: titular grande + resumen gráfico + tablas exactas plegadas. 5 pestañas (Ventas, Entregas, Formas de pago, Demanda, Ciclo), filtros globales de fecha (presets + rango personalizado) y filtros propios por pestaña que recalculan KPIs, gráficos y tablas. Datos simulados y deterministas; contadores, sparklines, donas, barras y Chart.js animados, con `prefers-reduced-motion` y el toggle “Reducir movimiento” del lab. |
 | **Modales** | Entrada/salida del modal canónico, 3 tamaños, cierre por ✕ / backdrop / Esc, autoplay para juzgar el ritmo. Es el prototipo de `src/lib/components/Modal.svelte`. |
 | **Morph** | Copia del modal de stepbro tasks: el modal vuela desde el botón con scale, blur, opacidad y radio; al cerrar vuelve al origen o colapsa en una píldora. Usa el mismo contenido de “Nueva factura”. Defaults de la v2: 500 ms, blur 9 px, backdrop 260 ms. |
 | **Kanban** | Copia fiel del Kanban real (`Kanban.svelte`): columnas Pedidos / En Proceso / Listo / Entregados / En espera, tarjetas de factura con cliente, domicilio, badges de entrega/urgencia, items y número. Multifunción: click para seleccionar, selección múltiple, arrastre del grupo con pila + tilt + FLIP de 620 ms, flechas ‹ › para mover la selección y “En espera” colapsable. Selector de **cantidades al multiseleccionar**: Actual, X / Y, Burbuja y Barra flotante. |
@@ -104,6 +105,18 @@ Listo/Entregados.
 - **El modal real no se monta condicionalmente desde el padre**: para animar la salida el componente tiene que seguir montado y recibir `open=false`.
 - Respetar `prefers-reduced-motion` con la opción de simulación del panel.
 
+## Escena Estadísticas (prototipo)
+
+Archivos: `lab/src/scenes/StatsScene.svelte`, `lab/src/lib/stats/*`.
+
+- **Nivel 0 · titular**: `HeroPanel` con número grande (`AnimatedNumber`), comparación contra el período anterior (`TrendPill`) y un visual (sparkline o dona).
+- **Nivel 1 · resumen**: 4 `StatCard` máximo + gráficos: `BarChart`/`LineChart` (Chart.js, tema claro/oscuro reactivo), `BarList`, `DonutRing`, `Sparkline`.
+- **Nivel 2 · exacto y opcional**: cada tarjeta (`SectionPanel`) tiene un botón **+** minimalista al lado de su gráfico/lista; al pulsarlo se expande (y se cierra con **×**) la tabla exacta debajo del mismo gráfico, sin salir de la tarjeta. Respeta `aria-expanded`, `aria-controls` e `inert` cuando está cerrado, y las tablas siguen los filtros activos.
+- **Filtros**: rango global (7d / 30d / 90d / 12m / Todo / fechas custom) + filtros por pestaña (agrupación de ventas, búsqueda/mínimo/orden en entregas, búsqueda/orden en pagos, ventana/búsqueda en demanda, búsqueda/estado en ciclo). Todo se recalcula desde `compute.ts`.
+- **Demanda**: titular accionable (qué semana conviene producir más, qué productos priorizar y qué semanas frenar), tarjetas de semanas fuertes/flojas, **curva de demanda** de pedidos (histórico + pronóstico), **Unidades por tipo de pedido** y **Productos que más se van a mover (top 10)** como gráficos multivariados (`MultiLineChart`) con historia sólida + pronóstico punteado, leyenda interactiva para mostrar/ocultar series y tabla exacta en el `+`; además el **plan de producción semanal** en barras coloreadas por acción (verde producir más / azul normal / rojo no conviene), listas de semanas para empujar o frenar, productos a priorizar y mix por tipo. La ventana de historia (6/12/24 meses) termina en la fecha de corte (`Hasta`); el plan no depende de que el rango visible sea corto.
+- **Datos**: `data.ts` genera ~1.900 facturas en 2 años con estacionalidad, entregas y pagos; semilla fija.
+- **Para promover a la app**: reemplazar `data.ts`/`compute.ts` por los utils reales (`facturas.ts`, `pagos.ts`, `demanda.ts`, `cicloCompra.ts`), mover `src/lib/stats/*` a `src/lib/components/stats/` y `stats.css` a estilos del tema. `BarChart` resuelve colores CSS (`var(--st-teal)`) leyendo el token sobre el canvas; los canvas no aceptan variables CSS directas.
+
 ## Estado
 
 - [x] Modales
@@ -111,4 +124,5 @@ Listo/Entregados.
 - [x] Kanban drag + FLIP (stepbro)
 - [x] Tacto
 - [x] Shared element (prototipo)
+- [x] Estadísticas (prototipo visual + filtros)
 - [ ] Toast / tabs / nav

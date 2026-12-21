@@ -227,11 +227,25 @@ export function ruleMatchesQuery(parsed: ParsedQuery, rule: PricingRule): string
 //   formato "{Categoria} {dims} {Nombre}": "Bastidor 34 x 56 Sin Tela".
 // - Si no (ej. "Pinturas", "Tapacanto"), formato "{Nombre} {dims}":
 //   "Pintura 34 x 54", "Tapacanto 45 x 32" (singularizado, sin duplicar).
+// - Si el texto trae restos de otro tipo/regla ("Bastidor Sin Tela pint"),
+//   se descartan; solo se conserva un prefijo ajeno a las reglas ("Marco dorado").
+
+/** ¿El token del resto coincide con un trigger (exacto, singular o prefijo), igual que ruleMatchScore? */
+function tokenMatchesTrigger(token: string, trigger: string, hasDims: boolean): boolean {
+  const t = normalizeText(token);
+  const m = normalizeText(trigger);
+  if (!t || !m) return false;
+  if (t === m || singularize(t) === singularize(m)) return true;
+  if ((t.length >= 2 || (t.length === 1 && hasDims)) && m.startsWith(t)) return true;
+  if (m.length >= 2 && t.startsWith(m)) return true;
+  return false;
+}
 
 export function buildSuggestionDesc(
   userQuery: string,
   ruleName: string,
   rule?: Pick<PricingRule, 'baseCategoria' | 'baseVariante' | 'matchTokens'> | null,
+  allRules?: Array<Pick<PricingRule, 'name' | 'matchTokens' | 'baseCategoria' | 'baseVariante'>>,
 ): string {
   const dimsRe = /\d+(?:[.,]\d+)?\s*[xX×]\s*\d+(?:[.,]\d+)?(?:\s*[xX×]\s*\d+(?:[.,]\d+)?)?/;
   const userDims = (userQuery || '').match(dimsRe);
@@ -271,25 +285,43 @@ export function buildSuggestionDesc(
   const remNorm = normalizeText(remainder);
   const remSing = singularize(remNorm);
 
-  // ¿El resto es la misma idea (exacto, plural o abreviatura/prefijo)?
-  // La inicial sola ("p"→"pintura") solo vale si hay medidas en la query.
+  // ¿La regla elegida aparece en el resto? Igual que ruleMatchScore: alcanza con
+  // que un token sea alias, singular/plural o prefijo ("pint"→"Pinturas", "sin"→"Sin Tela").
+  // Así, al cambiar de tipo ("Bastidor Sin Tela pint"), el texto viejo no se arrastra.
   const hasDims = !!userDims;
-  let consumed = remNorm.length === 0;
-  if (!consumed) {
-    if (remNorm === ruleNorm || remSing === ruleSing) consumed = true;
-    else if ((remNorm.length >= 2 || (remNorm.length === 1 && hasDims)) && (ruleNorm.startsWith(remNorm) || ruleSing.startsWith(remNorm))) consumed = true;
-    else if (ruleNorm.length >= 2 && (remNorm.startsWith(ruleNorm) || remNorm.startsWith(ruleSing))) consumed = true;
-    else {
-      // Alias: el resto es otro token de la misma regla ("marco"→Tapacanto, "embastar"→Pinturas)
-      const aliasHit = (rule?.matchTokens || []).some(t => {
-        const tn = normalizeText(String(t));
-        return tn && (tn === remNorm || singularize(tn) === remSing || ((remNorm.length >= 2 || (remNorm.length === 1 && hasDims)) && tn.startsWith(remNorm)));
-      });
-      if (aliasHit) consumed = true;
+  const selectedTriggers = triggers.map(t => normalizeText(String(t))).filter(Boolean);
+  const remTokens = remNorm.split(/\s+/).filter(Boolean);
+  let consumed = remTokens.length === 0
+    || remTokens.some(tok => selectedTriggers.some(tr => tokenMatchesTrigger(tok, tr, hasDims)));
+
+  // Palabras que pertenecen a otra regla, categoría o variante (ej. "Pintura" al
+  // volver a "Sin Tela", o "Bastidor"/"Sin Tela" al pasar a "Pinturas") son restos
+  // del tipo anterior, no un prefijo real: se descartan. Lo que quede
+  // ("Marco dorado" en "Marco dorado 45x32 Tapacanto") sí es un prefijo a conservar.
+  let prefixTokens = remTokens;
+  if (!consumed && remTokens.length > 0) {
+    const vocabRules = [
+      rule ? { name: ruleName, matchTokens: rule.matchTokens, baseCategoria: rule.baseCategoria, baseVariante: rule.baseVariante } : null,
+      ...(allRules || []),
+    ].filter(Boolean) as Array<{ name?: string; matchTokens?: string[]; baseCategoria?: string; baseVariante?: string }>;
+    const vocab = vocabRules
+      .flatMap(r => [r.name, r.baseCategoria, r.baseVariante, ...((r.matchTokens as string[]) || [])])
+      .flatMap(t => String(t || '').split(/\s+/))
+      .map(t => normalizeText(t))
+      .filter(t => t.length >= 2);
+    if (vocab.length > 0) {
+      const filtered = remTokens.filter(tok => !vocab.some(tr => tokenMatchesTrigger(tok, tr, hasDims)));
+      if (filtered.length === 0) consumed = true;
+      else prefixTokens = filtered;
+    }
+    if (!consumed) {
       // Resto es primera palabra de un nombre multi-palabra ("sin"→"sin tela")
-      if (!consumed && ruleNorm.includes(' ')) {
+      if (ruleNorm.includes(' ')) {
         const first = ruleNorm.split(/\s+/)[0];
-        if (remNorm === first || singularize(first) === remSing || ((remNorm.length >= 2 || (remNorm.length === 1 && hasDims)) && first.startsWith(remNorm))) consumed = true;
+        if (prefixTokens.some(tok => tok === first || singularize(first) === singularize(tok)
+          || ((tok.length >= 2 || (tok.length === 1 && hasDims)) && first.startsWith(tok)))) {
+          consumed = true;
+        }
       }
     }
   }
@@ -311,7 +343,7 @@ export function buildSuggestionDesc(
   }
 
   // Concepto distinto al de la regla: conservar prefijo ("Marco dorado 45x32 Tapacanto")
-  const prefix = capFirst(remainder);
+  const prefix = capFirst(prefixTokens.join(' '));
   return `${prefix} ${dimsText} ${ruleName}`.replace(/\s+/g, ' ').trim();
 }
 

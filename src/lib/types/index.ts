@@ -479,7 +479,7 @@ export interface PlanDeViaje {
   updated_at: string;
 }
 
-export type TabId = 'kanban' | 'facturacion' | 'ficha-semanal' | 'revision-comprobantes' | 'tela' | 'molduras' | 'productos' | 'clientes' | 'pagos' | 'estadisticas' | 'gastos' | 'papelera' | 'mapa' | 'analisis-usd' | 'gasto-rapido' | 'caja' | 'print-agent' | 'panel-control';
+export type TabId = 'kanban' | 'facturacion' | 'ficha-semanal' | 'revision-comprobantes' | 'tela' | 'molduras' | 'productos' | 'clientes' | 'pagos' | 'estadisticas' | 'gastos' | 'papelera' | 'mapa' | 'seguimiento' | 'analisis-usd' | 'gasto-rapido' | 'caja' | 'print-agent' | 'panel-control';
 
 // ── Reglas de estimación (oversize / cortes desde otra referencia) ──
 

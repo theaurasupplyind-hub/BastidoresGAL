@@ -96,7 +96,7 @@ function labelDe(d: Date): string {
 }
 
 function vacioPorTipo(): Record<TipoPedido, number> {
-  return { entelado: 0, sin_tela: 0, pintura: 0, rollo: 0, otros: 0 };
+  return { entelado: 0, sin_tela: 0, pintura: 0, rollo: 0, tapacanto: 0, otros: 0 };
 }
 
 function media(vals: number[]): number {

@@ -1,4 +1,8 @@
 export const CHANGELOG: Record<string, string> = {
+  '2.6.9': `Seguimiento en vivo: nueva pantalla "Entregas en curso" (desde Panel) con mapa de los viajes activos, recorrido del conductor, paradas pendientes/entregadas, próxima entrega con tiempo y distancia estimados, aviso de señal y botón para finalizar el viaje. Se actualiza sola cada pocos segundos.
+Estadísticas: renovada con titulares y tarjetas comparativas, gráficos animados (barras, líneas, dona) y tablas exactas plegables en cada sección; filtros de período y por pestaña en Ventas, Entregas, Formas de pago, Demanda y Ciclo de compra, con soporte de tema claro/oscuro.
+Entregas y demanda: nuevo tipo de pedido "Tapacanto" separado de "Otros".
+Precios: al cambiar el tipo de producto (pintura, tapacanto, sin tela, etc.) se descartan los restos del tipo anterior en la descripción sugerida y se conserva solo el prefijo propio.`,
   '2.6.8': `Asistente interno: más lectura de todo el sistema — nuevos datasets para recordatorios, papelera de tareas, imágenes de tareas, alias y fusiones de productos, clientes sin geocodificar, pendientes de cluster del mapa, estaciones de impresión, estado del dólar y actualización de la app; filtros con listas (IN) y operadores (eq, ne, contains, gt, gte, lt, lte).
 Asistente interno: nueva tool leer_prospecto para leer el contenido de las planillas Excel del mini-drive (Archivos).
 Asistente interno: nuevas tools de estadísticas que reutilizan los mismos cálculos de la pantalla — ventas y recurrencia, tiempos de entrega, formas de pago, pronóstico de demanda a 12 semanas y ciclo de compra de clientes.
